@@ -1,3 +1,4 @@
+use crate::connection::Transport;
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -64,15 +65,20 @@ impl TenantDirectoryCache {
         snapshot: &TenantDirectorySnapshot,
     ) -> Result<bool, Error> {
         let encoded = encode_snapshot(snapshot)?;
-        let reply: String = self
-            .client
-            .client
-            .eval(
-                PUBLISH_AUTHORITATIVE_SCRIPT,
-                vec![self.client.deployment_key(SNAPSHOT_KEY)],
-                vec![encoded],
-            )
-            .await?;
+        let key = self.client.deployment_key(SNAPSHOT_KEY);
+        let reply = match &self.client.client {
+            Transport::Remote(client) => {
+                crate::command::eval_string(
+                    client,
+                    PUBLISH_AUTHORITATIVE_SCRIPT,
+                    vec![key],
+                    vec![encoded],
+                )
+                .await?
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.publish_directory(key, encoded).await,
+        };
         match reply.as_str() {
             "stored" => Ok(true),
             "unchanged" => Ok(false),

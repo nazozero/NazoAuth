@@ -5,8 +5,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 #[tokio::test]
-async fn replay_is_atomic_scoped_and_durable() {
-    let path = std::env::temp_dir().join(format!("nazo-{}", Uuid::now_v7()));
+async fn embedded_replay_is_atomic_scoped_and_durable() {
+    let path = tempfile::tempdir().unwrap();
     let epoch = Uuid::now_v7();
     let tenant = TenantId::new(Uuid::now_v7()).unwrap();
     let open = || RespClient::open_embedded(&path, Duration::from_secs(5), "test", epoch);
@@ -36,22 +36,35 @@ async fn replay_is_atomic_scoped_and_durable() {
     );
     drop(store);
     drop(client);
-    let client = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(client) = open().await {
-                break client;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let client = open().await.unwrap();
     assert!(
         !ReplayStore::new(&client.for_tenant(tenant))
             .consume_jar("client", "proof", deadline)
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn embedded_expiry_epoch_and_open_exclusivity() {
+    let path = tempfile::tempdir().unwrap();
+    let epoch = Uuid::now_v7();
+    let tenant = TenantId::new(Uuid::now_v7()).unwrap();
+    let open = |id| RespClient::open_embedded(&path, Duration::from_secs(5), "test", id);
+    let client = open(epoch).await.unwrap();
+    assert!(open(epoch).await.is_err());
+    let replay = ReplayStore::new(&client.for_tenant(tenant));
+    assert!(replay.consume_dpop("key", "id", 1).await.unwrap());
+    assert!(!replay.consume_dpop("key", "id", 60).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    assert!(replay.consume_dpop("key", "id", 60).await.unwrap());
+    drop(replay);
     drop(client);
-    std::fs::remove_dir_all(path).unwrap();
+    let new_epoch = open(Uuid::now_v7()).await.unwrap();
+    assert!(
+        ReplayStore::new(&new_epoch.for_tenant(tenant))
+            .consume_dpop("key", "id", 60)
+            .await
+            .unwrap()
+    );
 }

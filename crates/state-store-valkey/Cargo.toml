@@ -9,13 +9,11 @@ publish = false
 
 [features]
 test-support = []
-embedded = ["dep:nazo-state", "dep:nazo-state-server", "dep:redis-protocol", "dep:tokio"]
+embedded = ["dep:nazo-state", "dep:tokio"]
 
 [dependencies]
-nazo-state = { git = "https://github.com/nazozero/nazo-state.git", rev = "213501342e8dd8f0021d6ed3dd417aafb15751de", default-features = false, features = ["persistence"], optional = true }
-nazo-state-server = { git = "https://github.com/nazozero/nazo-state.git", rev = "213501342e8dd8f0021d6ed3dd417aafb15751de", default-features = false, features = ["lua"], optional = true }
-redis-protocol = { version = "6", default-features = false, features = ["resp2", "bytes"], optional = true }
-tokio = { workspace = true, features = ["sync", "time"], optional = true }
+nazo-state = { git = "https://github.com/nazozero/nazo-state.git", rev = "a8c7bc50a74614ded5dae6f0615c81fb3c1598e9", default-features = false, features = ["fixed-clock"], optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
 blake3.workspace = true
 fred = { workspace = true, features = ["i-scripts"] }
 jiff.workspace = true
@@ -28,6 +26,7 @@ thiserror.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+tempfile = "3"
 futures-util.workspace = true
 nazo-valkey = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

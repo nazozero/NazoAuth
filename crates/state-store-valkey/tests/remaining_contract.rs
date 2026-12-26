@@ -100,6 +100,10 @@ async fn social_federation_state_is_consumed_once_and_keeps_provider_binding() {
     let Some((connection, _inspector)) = setup().await else {
         return;
     };
+    federation_binding(connection).await;
+}
+
+async fn federation_binding(connection: ValkeyConnection) {
     let store = AuthenticationStore::new(&connection);
     let state = format!("social-{}", uuid::Uuid::now_v7());
     let value = nazo_identity::federation::SocialFederationState {
@@ -134,6 +138,10 @@ async fn typed_passkey_ceremony_is_atomically_consumed_once_under_concurrency() 
     let Some((connection, _inspector)) = setup().await else {
         return;
     };
+    passkey_race(connection).await;
+}
+
+async fn passkey_race(connection: ValkeyConnection) {
     let store = AuthenticationStore::new(&connection);
     let suffix = uuid::Uuid::now_v7();
     let ceremony_id = format!("typed-{suffix}");
@@ -171,6 +179,10 @@ async fn saml_assertion_replay_reservation_is_atomic() {
     let Some((connection, _inspector)) = setup().await else {
         return;
     };
+    saml_replay(connection).await;
+}
+
+async fn saml_replay(connection: ValkeyConnection) {
     let store = AuthenticationStore::new(&connection);
     let signature = format!("saml-signature-{}", uuid::Uuid::now_v7());
     let (left, right) = tokio::join!(
@@ -189,6 +201,10 @@ async fn email_code_compare_delete_never_removes_a_newer_value() {
     let Some((connection, _inspector)) = setup().await else {
         return;
     };
+    email_ownership(connection).await;
+}
+
+async fn email_ownership(connection: ValkeyConnection) {
     let store = AuthenticationStore::new(&connection);
     let email = format!("cas-{}@example.com", uuid::Uuid::now_v7());
     let tenant_id = tenant(20);
@@ -322,6 +338,10 @@ async fn email_verification_state_isolated_by_tenant() {
     let Some((connection, _inspector)) = setup().await else {
         return;
     };
+    tenant_isolation(connection).await;
+}
+
+async fn tenant_isolation(connection: ValkeyConnection) {
     let store = AuthenticationStore::new(&connection);
     let first_tenant = tenant(101);
     let second_tenant = tenant(202);
@@ -483,6 +503,10 @@ async fn login_session_create_is_atomic_and_never_overwrites_a_collision() {
     let Some((connection, _inspector)) = setup().await else {
         return;
     };
+    session_collision(connection).await;
+}
+
+async fn session_collision(connection: ValkeyConnection) {
     let sessions = nazo_valkey::SessionStore::new(&connection);
     let session_id = format!("login-collision-{}", uuid::Uuid::now_v7());
     let first = SessionRecord::new(
@@ -687,6 +711,10 @@ async fn token_state_preserves_native_sso_key_contract() {
     let Some((connection, _)) = setup().await else {
         return;
     };
+    native_sso(connection).await;
+}
+
+async fn native_sso(connection: ValkeyConnection) {
     let store = TokenStateStore::new(&connection);
     let tenant = uuid::Uuid::from_u128(1);
     let user = uuid::Uuid::from_u128(2);
@@ -1171,4 +1199,31 @@ async fn typed_passkey_duplicate_recognized_field_fails_closed_after_atomic_cons
             .is_none(),
         "malformed ceremony must stay one-time after GETDEL"
     );
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_remaining_contract() {
+    let (_dir, conn) = support::embedded().await;
+    email_ownership(conn.clone()).await;
+    federation_binding(conn.clone()).await;
+    passkey_race(conn.clone()).await;
+    saml_replay(conn.clone()).await;
+    tenant_isolation(conn.clone()).await;
+    session_collision(conn.clone()).await;
+    native_sso(conn.clone()).await;
+
+    let rate = RateLimitStore::new(&conn);
+    let mut counts = futures_util::future::join_all(
+        (0..32).map(|_| rate.increment(RateDimension::Auth, "concurrent", 30)),
+    )
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+    counts.sort_unstable();
+    assert_eq!(counts, (1..=32).collect::<Vec<_>>());
 }

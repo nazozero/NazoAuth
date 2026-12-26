@@ -98,24 +98,6 @@ avatar directory = DATA_DIR + "/tenants/{tenant_uuid}/avatars"
 | `PENDING_MFA_SESSION_TTL_SECONDS` | `600` | Pending MFA session lifetime; must be shorter than the full session lifetime. |
 | `MFA_TOTP_ENCRYPTION_KEY` / `MFA_TOTP_ENCRYPTION_KEY_ID` | generated under `DATA_DIR/secrets` | Current 32-byte base64url key and derived version id for TOTP seed envelope encryption. Prefer `MFA_TOTP_ENCRYPTION_KEY_FILE` when importing a controlled existing key. |
 | `MFA_TOTP_PREVIOUS_ENCRYPTION_KEY` / `MFA_TOTP_PREVIOUS_ENCRYPTION_KEY_ID` | unset | Optional prior key during a controlled key transition. The PostgreSQL adapter checks retained key references before activation; bounded background maintenance re-wraps old envelopes. |
-
-### Transient state
-
-The default build uses the existing Valkey settings for a standalone RESP service.
-The endpoint must support atomic Lua EVAL with cjson, TIME, GETDEL, absolute
-expiry commands including PEXPIRETIME, and sorted sets including ZRANGEBYSCORE
-and ZSCORE. Enable Lua when running Nazo-State as a service. Cluster routing
-is unsupported because state transitions can touch multiple keys.
-
-For a single native server, build with `cargo build --release -p nazo-server --features embedded-state`
-and set `VALKEY_URL: "file:///var/lib/nazoauth/state"`. The process opens a
-dedicated local directory with synchronous WAL and runs one embedded command
-session without a listener. Restrict directory access to the service account.
-Keep the same deployment ID, `VALKEY_STATE_EPOCH` and directory across restarts.
-An empty directory starts a new state history. Switching endpoints does not
-migrate live sessions or replay markers. Replicas of the application must
-use the same remote service.
-
 | `OPENID4VC_REVOCATION_POLICY` | `disabled` | `disabled`, `optional`, or `required`. The VP verifier requires `required`. Certificate, trust-anchor, and revocation facts are read from the managed shared signing-key generation, so certificate checks require no network or file I/O. Individual credential status lists are fetched over bounded HTTPS separately. |
 | `OPENID4VC_MDOC_ISSUING_COUNTRY` | unset | Required only when local keyctl generates a certificate for an enabled `mso_mdoc` configuration. Two uppercase ASCII letters, and the generated DS/IACA Subject `C` uses this value. It is not required for externally issued certificate chains. |
 | `SECURITY_AUDIT_REQUIRE_LEAST_PRIVILEGE` | `true` | Reject startup and high-impact administration when the server role is a superuser, can assume a ledger owner/privileged role, has direct ledger table capabilities, or lacks the writer function grants. |
@@ -134,6 +116,28 @@ the operating system trust store; bundled WebPKI roots are used only when the
 platform store is empty. This path does not load `libpq` or the system OpenSSL
 ABI. Use `sslmode=require` for remote or untrusted networks and
 `sslmode=disable` only for a separately protected local/private transport.
+
+### Transient state
+
+The default build uses the existing Valkey settings for a standalone RESP service.
+The endpoint must support atomic Lua EVAL with cjson, TIME, GETDEL, absolute
+expiry commands including PEXPIRETIME, and sorted sets including ZRANGEBYSCORE
+and ZSCORE. Enable Lua when running Nazo-State as a service. Cluster routing
+is unsupported because state transitions can touch multiple keys.
+
+For a single native server, build with `cargo build --release -p nazo-server --features embedded-state`
+and set `VALKEY_URL: "file:///var/lib/nazoauth/state"`. The adapter opens the
+directory exclusively through the Nazo-State core Rust API. It uses synchronous
+WAL commits and native transactions without a listener, RESP frames or Lua.
+Reads access the store directly. Writes run on Tokio's blocking pool.
+A timed-out write may already have committed. Do not retry it blindly.
+The adapter sweeps expired keys and checkpoints the WAL every minute.
+A stopped maintenance task fails readiness. Restrict directory access to
+the service account.
+Keep the same deployment ID, `VALKEY_STATE_EPOCH` and directory across restarts.
+An empty directory starts a new state history. Switching endpoints does not
+migrate live sessions or replay markers. Replicas of the application must
+use the same remote service.
 
 ## Secret file inputs
 

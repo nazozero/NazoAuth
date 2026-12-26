@@ -575,7 +575,10 @@ Existing mTLS tests still reject future/expired DER and validate current trust.
 
 ### RESP and embedded state
 
-Run `cargo test --locked -p nazo-valkey --features embedded` for local
-WAL recovery, replay and CIBA tests. To also run the remote contracts,
+Run `cargo test --locked -p nazo-valkey --features embedded -- embedded` to test
+local WAL recovery, replay, tenant isolation, session rotation, authorization,
+delivery, CIBA, device grants and avatar leases. To run both transports,
 set `VALKEY_URL` to a disposable standalone Redis-compatible service with
-Lua enabled and pass `-- --test-threads=1`. The remote tests write test keys.
+Lua enabled and run
+`cargo test --locked -p nazo-valkey --features embedded -- --test-threads=1`.
+The remote tests write test keys.

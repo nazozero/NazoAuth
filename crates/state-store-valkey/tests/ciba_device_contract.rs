@@ -302,23 +302,6 @@ async fn ciba_decision_atomically_schedules_and_terminally_acks_ping_delivery() 
     ping_delivery_contract(connection, server_time(&inspector).await).await;
 }
 
-#[cfg(feature = "embedded")]
-#[tokio::test]
-async fn embedded_ping_delivery() {
-    let id = uuid::Uuid::now_v7();
-    let path = std::env::temp_dir().join(format!("nazo-ciba-{id}"));
-    let client = nazo_valkey::RespClient::open_embedded(&path, Duration::from_secs(5), "test", id)
-        .await
-        .unwrap();
-    ping_delivery_contract(
-        client.for_tenant(nazo_identity::TenantId::new(id).unwrap()),
-        Timestamp::now().as_second(),
-    )
-    .await;
-    drop(client);
-    std::fs::remove_dir_all(path).unwrap();
-}
-
 async fn ping_delivery_contract(connection: ValkeyConnection, now: i64) {
     let auth_req_id = format!("ciba-ping-{}", uuid::Uuid::now_v7());
     let user_id = uuid::Uuid::from_u128(7);
@@ -718,6 +701,10 @@ async fn concurrent_device_polls_atomically_accumulate_slow_down() {
         return;
     };
     let now = Timestamp::new(server_time(&inspector).await, 0).unwrap();
+    poll_race(connection, now).await;
+}
+
+async fn poll_race(connection: ValkeyConnection, now: Timestamp) {
     let device_code = format!("device-poll-{}", uuid::Uuid::now_v7());
     let user_code = format!("POLL-{}", uuid::Uuid::now_v7());
     let mut state = pending_device(now);
@@ -767,6 +754,10 @@ async fn approved_device_code_remains_retryable_for_owner_claim() {
         return;
     };
     let now = Timestamp::new(server_time(&inspector).await, 0).unwrap();
+    approved_device(connection, now).await;
+}
+
+async fn approved_device(connection: ValkeyConnection, now: Timestamp) {
     let device_code = format!("device-consume-{}", uuid::Uuid::now_v7());
     let user_code = format!("CONSUME-{}", uuid::Uuid::now_v7());
     let payload = match pending_device(now) {
@@ -816,6 +807,10 @@ async fn concurrent_device_denials_commit_one_terminal_result() {
         return;
     };
     let now = Timestamp::new(server_time(&inspector).await, 0).unwrap();
+    denial_race(connection, now).await;
+}
+
+async fn denial_race(connection: ValkeyConnection, now: Timestamp) {
     let device_code = format!("device-decision-{}", uuid::Uuid::now_v7());
     let user_code = format!("DECISION-{}", uuid::Uuid::now_v7());
     let state = pending_device(now);
@@ -1221,4 +1216,18 @@ async fn protocol_ciba_deadline_delete_rejects_elapsed_authority_without_mutatio
         CibaAtomicResult::Applied
     );
     assert!(store.load(&id).await.unwrap().is_none());
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_ciba_device_contract() {
+    let (_dir, conn) = support::embedded().await;
+    let now = Timestamp::new(Timestamp::now().as_second(), 0).unwrap();
+    ping_delivery_contract(conn.clone(), now.as_second()).await;
+    poll_race(conn.clone(), now).await;
+    approved_device(conn.clone(), now).await;
+    denial_race(conn, now).await;
 }

@@ -189,7 +189,7 @@ async fn health_check(client: &Transport) -> Result<(), Error> {
     let response: String = match client {
         Transport::Remote(client) => client.ping(None).await.map_err(Error::from_fred)?,
         #[cfg(feature = "embedded")]
-        Transport::Embedded(client) => client.run("PING", vec![]).await?,
+        Transport::Embedded(client) => return client.health(),
     };
     if response == "PONG" {
         Ok(())

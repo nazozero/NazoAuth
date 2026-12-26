@@ -1,3 +1,4 @@
+use crate::connection::Transport;
 use crate::{Error, RespConnection, command, keys};
 use jiff::Timestamp;
 use nazo_auth::{DpopStateFuture, DpopStateStoreError, DpopStateStorePort};
@@ -189,16 +190,29 @@ impl ReplayStore {
         jti: &str,
         window: nazo_auth::ClientAttestationProofWindow,
     ) -> Result<bool, Error> {
-        let reply = command::eval_string(
-            &self.connection,
-            CLIENT_ATTESTATION_PROOF_SCRIPT,
-            vec![keys::client_attestation_replay(client_id, jti)],
-            vec![
-                window.not_before().to_string(),
-                window.expires_at().to_string(),
-            ],
-        )
-        .await?;
+        let scoped = self
+            .connection
+            .state_key(keys::client_attestation_replay(client_id, jti));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    CLIENT_ATTESTATION_PROOF_SCRIPT,
+                    vec![scoped],
+                    vec![
+                        window.not_before().to_string(),
+                        window.expires_at().to_string(),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .consume(scoped, window.not_before(), window.expires_at())
+                    .await;
+            }
+        }?;
         match reply.as_str() {
             "accepted" => Ok(true),
             "rejected" => Ok(false),
@@ -247,13 +261,20 @@ impl ReplayStore {
     }
 
     async fn consume_key_until(&self, key: String, expires_at: i64) -> Result<bool, Error> {
-        let reply = command::eval_string(
-            &self.connection,
-            ABSOLUTE_REPLAY_SCRIPT,
-            vec![key],
-            vec![expires_at.to_string()],
-        )
-        .await?;
+        let scoped = self.connection.state_key(key);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    ABSOLUTE_REPLAY_SCRIPT,
+                    vec![scoped],
+                    vec![expires_at.to_string()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.consume(scoped, i64::MIN, expires_at).await,
+        }?;
         match reply.as_str() {
             "accepted" => Ok(true),
             "rejected" => Ok(false),
