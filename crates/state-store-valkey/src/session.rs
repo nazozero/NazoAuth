@@ -4,7 +4,7 @@ use nazo_identity::{UserId, session::SessionRecord};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const ADVANCE_UPSTREAM_SCOPE: &str = r#"
 local cutoff = tonumber(ARGV[1])
@@ -147,11 +147,11 @@ impl StoredSession {
 
 #[derive(Clone, Debug)]
 pub struct SessionStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl SessionStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

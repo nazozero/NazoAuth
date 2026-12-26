@@ -5,7 +5,7 @@ use nazo_auth::{
     DecisionMaterialDiscardOutcome, PushedAuthorizationRequest,
 };
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 // Preserve the sequential cleanup contract inside one command. A consent
 // failure leaves PAR untouched; a PAR failure never restores deleted consent.
@@ -97,7 +97,7 @@ pub enum AuthorizationPreparationWrite {
 
 #[derive(Clone, Debug)]
 pub struct AuthorizationStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 // Lua owns the state transition, but must never decode the approved payload.
@@ -149,7 +149,7 @@ mod opaque_payload {
 }
 
 impl AuthorizationStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

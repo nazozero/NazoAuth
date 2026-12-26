@@ -136,7 +136,7 @@ redis.call('SET', KEYS[1], cjson.encode(state), 'KEEPTTL')
 return 'applied'
 "#;
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 /// Initial authorization only. Later-stage fields are installed by their
 /// owning atomic transition, never serialized as unused placeholders.
@@ -226,11 +226,11 @@ impl TryFrom<AvatarUploadAuthorizationWire> for AvatarUploadAuthorization {
 
 #[derive(Clone, Debug)]
 pub struct AvatarUploadStateStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl AvatarUploadStateStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

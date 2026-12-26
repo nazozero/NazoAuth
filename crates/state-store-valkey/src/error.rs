@@ -8,7 +8,7 @@ pub enum ErrorKind {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Valkey {kind:?}: {message}")]
+#[error("RESP {kind:?}: {message}")]
 pub struct Error {
     kind: ErrorKind,
     message: String,
@@ -19,6 +19,15 @@ pub struct Error {
 impl Error {
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    #[cfg(feature = "embedded")]
+    pub(crate) fn embedded(kind: ErrorKind) -> Self {
+        Self {
+            kind,
+            message: "embedded Nazo-State operation failed".into(),
+            source: None,
+        }
     }
 
     pub(crate) fn unexpected(message: impl Into<String>) -> Self {

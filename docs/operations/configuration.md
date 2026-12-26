@@ -74,7 +74,7 @@ avatar directory = DATA_DIR + "/tenants/{tenant_uuid}/avatars"
 | `TRANSPORT_MODE` | implicit only for loopback HTTP | `loopback-http`, `direct-tls`, or `trusted-proxy`; required for non-loopback issuers. This is a process transport boundary, not a tenant selector. |
 | `DATABASE_URL` | `postgresql://postgres:postgres@127.0.0.1:5432/oauth` | PostgreSQL connection string for the current `nazoauth` launcher |
 | `DATABASE_MAX_CONNECTIONS` | `auto` | At startup, use twice the logical CPUs available to the NazoAuth process (4 CPUs give 8 connections). If CPU detection fails, the limit is 2. A positive integer sets the exact per-process pool limit. For a separately sized or shared PostgreSQL server, set an explicit limit from its available capacity and the number of application instances. Existing numeric settings continue to apply. |
-| `VALKEY_URL` | `redis://127.0.0.1:6379/0` | Valkey connection string; startup rejects an unmarked nonempty database rather than adopting historical keys |
+| `VALKEY_URL` | `redis://127.0.0.1:6379/0` | Standalone Redis-compatible RESP endpoint or a local Nazo-State directory with the embedded-state build |
 | `VALKEY_STATE_EPOCH` | none (required UUIDv7) | Deployment state boundary. Every transient business key is physically namespaced as `nazo:state:v1:<deployment>:<epoch>:`. Set a fresh UUIDv7 before a restored candidate starts; never reuse a prior epoch. |
 | `DATA_DIR` | `runtime` | Base directory for persistent local files |
 | `UI_ENABLED` | `true` | Host the default or custom static UI under `/ui/`; set false for API-only or external UI hosting |
@@ -98,6 +98,23 @@ avatar directory = DATA_DIR + "/tenants/{tenant_uuid}/avatars"
 | `PENDING_MFA_SESSION_TTL_SECONDS` | `600` | Pending MFA session lifetime; must be shorter than the full session lifetime. |
 | `MFA_TOTP_ENCRYPTION_KEY` / `MFA_TOTP_ENCRYPTION_KEY_ID` | generated under `DATA_DIR/secrets` | Current 32-byte base64url key and derived version id for TOTP seed envelope encryption. Prefer `MFA_TOTP_ENCRYPTION_KEY_FILE` when importing a controlled existing key. |
 | `MFA_TOTP_PREVIOUS_ENCRYPTION_KEY` / `MFA_TOTP_PREVIOUS_ENCRYPTION_KEY_ID` | unset | Optional prior key during a controlled key transition. The PostgreSQL adapter checks retained key references before activation; bounded background maintenance re-wraps old envelopes. |
+
+### Transient state
+
+The default build uses the existing Valkey settings for a standalone RESP service.
+The endpoint must support atomic Lua EVAL with cjson, TIME, GETDEL, absolute
+expiry commands including PEXPIRETIME, and sorted sets including ZRANGEBYSCORE
+and ZSCORE. Enable Lua when running Nazo-State as a service. Cluster routing
+is unsupported because state transitions can touch multiple keys.
+
+For a single native server, build with `cargo build --release -p nazo-server --features embedded-state`
+and set `VALKEY_URL: "file:///var/lib/nazoauth/state"`. The process opens a
+dedicated local directory with synchronous WAL and runs one embedded command
+session without a listener. Restrict directory access to the service account.
+Keep the same deployment ID, `VALKEY_STATE_EPOCH` and directory across restarts.
+An empty directory starts a new state history. Switching endpoints does not
+migrate live sessions or replay markers. Replicas of the application must
+use the same remote service.
 
 | `OPENID4VC_REVOCATION_POLICY` | `disabled` | `disabled`, `optional`, or `required`. The VP verifier requires `required`. Certificate, trust-anchor, and revocation facts are read from the managed shared signing-key generation, so certificate checks require no network or file I/O. Individual credential status lists are fetched over bounded HTTPS separately. |
 | `OPENID4VC_MDOC_ISSUING_COUNTRY` | unset | Required only when local keyctl generates a certificate for an enabled `mso_mdoc` configuration. Two uppercase ASCII letters, and the generated DS/IACA Subject `C` uses this value. It is not required for externally issued certificate chains. |

@@ -10,22 +10,46 @@ use uuid::Uuid;
 
 use crate::Error;
 
-/// One initialized physical Valkey client shared by every tenant in a
+/// One initialized RESP client shared by every tenant in a
 /// deployment.
 #[derive(Clone)]
-pub struct ValkeyClient {
-    pub(crate) client: fred::prelude::Client,
+pub struct RespClient {
+    pub(crate) client: Transport,
     namespace: String,
 }
 
 /// Cloneable connection handle used only to construct focused stores.
 #[derive(Clone)]
-pub struct ValkeyConnection {
-    pub(crate) client: fred::prelude::Client,
+pub struct RespConnection {
+    pub(crate) client: Transport,
     namespace: String,
 }
 
-impl ValkeyClient {
+#[derive(Clone)]
+pub(crate) enum Transport {
+    Remote(fred::prelude::Client),
+    #[cfg(feature = "embedded")]
+    Embedded(crate::embedded::Embedded),
+}
+
+impl RespClient {
+    /// Open a single-process synchronous WAL store. Use one client per deployment.
+    #[cfg(feature = "embedded")]
+    pub async fn open_embedded(
+        path: impl AsRef<std::path::Path>,
+        command_timeout: Duration,
+        deployment_id: &str,
+        state_epoch: Uuid,
+    ) -> Result<Self, Error> {
+        let namespace = deployment_namespace(deployment_id, state_epoch)?;
+        let client =
+            crate::embedded::Embedded::open(path.as_ref().to_owned(), command_timeout).await?;
+        Ok(Self {
+            client: Transport::Embedded(client),
+            namespace,
+        })
+    }
+
     /// Wrap an initialized Fred client in one deployment namespace.
     pub fn from_existing_client(
         client: fred::prelude::Client,
@@ -33,7 +57,7 @@ impl ValkeyClient {
         state_epoch: Uuid,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client,
+            client: Transport::Remote(client),
             namespace: deployment_namespace(deployment_id, state_epoch)?,
         })
     }
@@ -48,7 +72,7 @@ impl ValkeyClient {
         let config = Config::from_url(url).map_err(Error::from_fred)?;
         if !matches!(config.server, ServerConfig::Centralized { .. }) {
             return Err(Error::unexpected(
-                "only standalone Valkey topology is supported by reviewed multi-key scripts",
+                "only standalone RESP topology is supported by reviewed multi-key scripts",
             ));
         }
         let mut builder = Builder::from_config(config);
@@ -62,11 +86,14 @@ impl ValkeyClient {
         });
         let client = builder.build().map_err(Error::from_fred)?;
         client.init().await.map_err(Error::from_fred)?;
-        Ok(Self { client, namespace })
+        Ok(Self {
+            client: Transport::Remote(client),
+            namespace,
+        })
     }
 
-    pub fn for_tenant(&self, tenant_id: TenantId) -> ValkeyConnection {
-        ValkeyConnection {
+    pub fn for_tenant(&self, tenant_id: TenantId) -> RespConnection {
+        RespConnection {
             client: self.client.clone(),
             namespace: format!("{}tenant:{}:", self.namespace, tenant_id.as_uuid()),
         }
@@ -81,7 +108,7 @@ impl ValkeyClient {
     }
 }
 
-impl ValkeyConnection {
+impl RespConnection {
     /// Wrap an already initialized Fred client in an explicit physical state
     /// namespace. Callers must provide the same deployment and epoch contract
     /// as normal startup; this constructor has no fallback namespace.
@@ -92,7 +119,7 @@ impl ValkeyConnection {
         tenant_id: TenantId,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client,
+            client: Transport::Remote(client),
             namespace: state_namespace(deployment_id, state_epoch, tenant_id)?,
         })
     }
@@ -105,7 +132,7 @@ impl ValkeyConnection {
         tenant_id: TenantId,
     ) -> Result<Self, Error> {
         Ok(
-            ValkeyClient::connect(url, command_timeout, deployment_id, state_epoch)
+            RespClient::connect(url, command_timeout, deployment_id, state_epoch)
                 .await?
                 .for_tenant(tenant_id),
         )
@@ -123,10 +150,6 @@ impl ValkeyConnection {
     pub(crate) fn state_keys(&self, keys: Vec<String>) -> Vec<String> {
         keys.into_iter().map(|key| self.state_key(key)).collect()
     }
-
-    pub(crate) fn state_prefix(&self) -> &str {
-        &self.namespace
-    }
 }
 
 pub(crate) fn deployment_namespace(
@@ -141,7 +164,7 @@ pub(crate) fn deployment_namespace(
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
     {
         return Err(Error::unexpected(
-            "Valkey deployment identifier must be 1..=255 ASCII letters, digits, dots, dashes, or underscores",
+            "RESP deployment identifier must be 1..=255 ASCII letters, digits, dots, dashes, or underscores",
         ));
     }
     if state_epoch.is_nil() {
@@ -162,25 +185,29 @@ pub(crate) fn state_namespace(
     ))
 }
 
-async fn health_check(client: &fred::prelude::Client) -> Result<(), Error> {
-    let response: String = client.ping(None).await.map_err(Error::from_fred)?;
+async fn health_check(client: &Transport) -> Result<(), Error> {
+    let response: String = match client {
+        Transport::Remote(client) => client.ping(None).await.map_err(Error::from_fred)?,
+        #[cfg(feature = "embedded")]
+        Transport::Embedded(client) => client.run("PING", vec![]).await?,
+    };
     if response == "PONG" {
         Ok(())
     } else {
         Err(Error::unexpected(
-            "Valkey PING returned an unexpected response",
+            "RESP PING returned an unexpected response",
         ))
     }
 }
 
-impl std::fmt::Debug for ValkeyClient {
+impl std::fmt::Debug for RespClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ValkeyClient { .. }")
+        formatter.write_str("RespClient { .. }")
     }
 }
 
-impl std::fmt::Debug for ValkeyConnection {
+impl std::fmt::Debug for RespConnection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ValkeyConnection { .. }")
+        formatter.write_str("RespConnection { .. }")
     }
 }

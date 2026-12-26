@@ -1,4 +1,4 @@
-//! Focused Valkey-backed storage mechanisms for NazoAuth.
+//! Standalone Redis-compatible RESP storage mechanisms for NazoAuth.
 
 mod authentication;
 mod authorization;
@@ -9,6 +9,8 @@ mod command;
 mod connection;
 mod delivery;
 mod device;
+#[cfg(feature = "embedded")]
+mod embedded;
 mod error;
 mod keys;
 mod rate_limit;
@@ -26,7 +28,8 @@ pub use authorization::{AuthorizationPreparationWrite, AuthorizationStore};
 pub use authorization_state::AuthorizationStateAdapter;
 pub use avatar_upload_state::AvatarUploadStateStore;
 pub use ciba::CibaStore;
-pub use connection::{ValkeyClient, ValkeyConnection};
+pub use connection::{RespClient, RespConnection};
+pub use connection::{RespClient as ValkeyClient, RespConnection as ValkeyConnection};
 pub use delivery::DeliveryStore;
 pub use device::DeviceStore;
 pub use error::{Error, ErrorKind};

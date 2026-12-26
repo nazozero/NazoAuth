@@ -9,7 +9,7 @@ use nazo_identity::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const STAGE_SCRIPT: &str = r#"
 local now = redis.call('TIME')
@@ -68,11 +68,11 @@ fn parse_delivery(raw: String) -> Result<Option<DeliveryRecord>, Error> {
 
 #[derive(Clone, Debug)]
 pub struct DeliveryStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl DeliveryStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

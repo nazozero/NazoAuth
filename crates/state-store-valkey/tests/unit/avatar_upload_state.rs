@@ -1,6 +1,5 @@
 use super::*;
 use crate::ErrorKind;
-use fred::prelude::LuaInterface;
 use std::time::Duration;
 
 fn authorization() -> AvatarUploadAuthorization {

@@ -1,11 +1,10 @@
-use fred::prelude::LuaInterface;
 use nazo_auth::DeviceAuthorizationState;
 use nazo_auth::{
     DeviceAtomicResult, DeviceCreateResult, DeviceStatePortError, DeviceStateReplacement,
     DeviceStateStorePort, DeviceStateVersion, StoredDeviceAuthorization,
 };
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const CREATE_DEVICE_SCRIPT: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 1 then return 'device_collision' end
@@ -60,10 +59,10 @@ return 'applied'
 
 #[derive(Clone, Debug)]
 pub struct DeviceStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl DeviceStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -129,8 +128,7 @@ impl DeviceStore {
                 self.connection.state_keys(vec![key]),
                 Vec::<String>::new(),
             )
-            .await
-            .map_err(Error::from_fred)?;
+            .await?;
         let Some((raw, deadline)) = snapshot else {
             return Ok(None);
         };

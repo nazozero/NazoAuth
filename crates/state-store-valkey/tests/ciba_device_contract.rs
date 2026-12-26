@@ -299,9 +299,29 @@ async fn ciba_decision_atomically_schedules_and_terminally_acks_ping_delivery() 
     let Some((connection, inspector)) = setup().await else {
         return;
     };
+    ping_delivery_contract(connection, server_time(&inspector).await).await;
+}
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_ping_delivery() {
+    let id = uuid::Uuid::now_v7();
+    let path = std::env::temp_dir().join(format!("nazo-ciba-{id}"));
+    let client = nazo_valkey::RespClient::open_embedded(&path, Duration::from_secs(5), "test", id)
+        .await
+        .unwrap();
+    ping_delivery_contract(
+        client.for_tenant(nazo_identity::TenantId::new(id).unwrap()),
+        Timestamp::now().as_second(),
+    )
+    .await;
+    drop(client);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+async fn ping_delivery_contract(connection: ValkeyConnection, now: i64) {
     let auth_req_id = format!("ciba-ping-{}", uuid::Uuid::now_v7());
     let user_id = uuid::Uuid::from_u128(7);
-    let now = server_time(&inspector).await;
     let state = CibaRequestState {
         client_id: "ping-client".to_owned(),
         user_id,
@@ -345,9 +365,13 @@ async fn ciba_decision_atomically_schedules_and_terminally_acks_ping_delivery() 
         .await
         .unwrap();
 
-    let batch = store.claim_due_ping(now, now + 15, 10).await.unwrap();
-    assert_eq!(batch.scanned, 1);
-    let deliveries = batch.deliveries;
+    let claims =
+        futures_util::future::join_all((0..2).map(|_| store.claim_due_ping(now, now + 15, 10)))
+            .await;
+    let deliveries: Vec<_> = claims
+        .into_iter()
+        .flat_map(|batch| batch.unwrap().deliveries)
+        .collect();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].auth_req_id, auth_req_id);
     assert_eq!(deliveries[0].attempts, 1);

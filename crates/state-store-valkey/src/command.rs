@@ -1,6 +1,6 @@
-use fred::prelude::{Expiration, KeysInterface, SetOptions};
+use fred::prelude::{Expiration, FromValue, KeysInterface, LuaInterface, SetOptions};
 
-use crate::{Error, ValkeyConnection};
+use crate::{Error, RespConnection, connection::Transport};
 
 const COMPARE_DELETE_SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -21,22 +21,15 @@ pub(crate) enum CompareDelete {
 }
 
 pub(crate) async fn set_ex_nx(
-    connection: &ValkeyConnection,
+    connection: &RespConnection,
     key: String,
     value: impl Into<fred::types::Value> + Send,
     ttl_seconds: u64,
 ) -> Result<bool, Error> {
     let reply = connection
         .client
-        .set::<Option<String>, _, _>(
-            connection.state_key(key),
-            value,
-            Some(Expiration::EX(ttl_seconds.min(i64::MAX as u64) as i64)),
-            Some(SetOptions::NX),
-            false,
-        )
-        .await
-        .map_err(Error::from_fred)?;
+        .set(connection.state_key(key), value.into(), ttl_seconds, true)
+        .await?;
     match reply.as_deref() {
         Some("OK") => Ok(true),
         None => Ok(false),
@@ -47,67 +40,168 @@ pub(crate) async fn set_ex_nx(
 }
 
 pub(crate) async fn set_ex(
-    connection: &ValkeyConnection,
+    connection: &RespConnection,
     key: String,
     value: impl Into<fred::types::Value> + Send,
     ttl_seconds: u64,
 ) -> Result<(), Error> {
-    connection
+    match connection
         .client
-        .set::<(), _, _>(
-            connection.state_key(key),
-            value,
-            Some(Expiration::EX(ttl_seconds.min(i64::MAX as u64) as i64)),
-            None,
-            false,
-        )
-        .await
-        .map_err(Error::from_fred)
+        .set(connection.state_key(key), value.into(), ttl_seconds, false)
+        .await?
+        .as_deref()
+    {
+        Some("OK") => Ok(()),
+        _ => Err(Error::unexpected("unexpected SET reply")),
+    }
+}
+
+impl Transport {
+    pub(crate) async fn due_members(
+        &self,
+        key: String,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, Error> {
+        use fred::interfaces::SortedSetsInterface;
+        let limit = i64::try_from(limit).map_err(|_| Error::unexpected("invalid scan limit"))?;
+        match self {
+            Self::Remote(client) => client
+                .zrangebyscore(key, "-inf", now as f64, false, Some((0, limit)))
+                .await
+                .map_err(Error::from_fred),
+            #[cfg(feature = "embedded")]
+            Self::Embedded(client) => {
+                client
+                    .run(
+                        "ZRANGEBYSCORE",
+                        vec![
+                            key.into(),
+                            "-inf".into(),
+                            now.to_string().into(),
+                            "LIMIT".into(),
+                            "0".into(),
+                            limit.to_string().into(),
+                        ],
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn set(
+        &self,
+        key: String,
+        value: fred::types::Value,
+        ttl: u64,
+        nx: bool,
+    ) -> Result<Option<String>, Error> {
+        let ttl = ttl.min(i64::MAX as u64) as i64;
+        match self {
+            Self::Remote(client) => client
+                .set(
+                    key,
+                    value,
+                    Some(Expiration::EX(ttl)),
+                    nx.then_some(SetOptions::NX),
+                    false,
+                )
+                .await
+                .map_err(Error::from_fred),
+            #[cfg(feature = "embedded")]
+            Self::Embedded(client) => {
+                let mut args = vec![key.into(), value, "EX".into(), ttl.to_string().into()];
+                if nx {
+                    args.push("NX".into());
+                }
+                client.run("SET", args).await
+            }
+        }
+    }
+
+    pub(crate) async fn get(&self, key: String) -> Result<Option<String>, Error> {
+        match self {
+            Self::Remote(client) => client.get(key).await.map_err(Error::from_fred),
+            #[cfg(feature = "embedded")]
+            Self::Embedded(client) => client.run("GET", vec![key.into()]).await,
+        }
+    }
+
+    pub(crate) async fn eval<R: FromValue, V>(
+        &self,
+        script: &'static str,
+        keys: Vec<String>,
+        args: V,
+    ) -> Result<R, Error>
+    where
+        V: TryInto<fred::types::MultipleValues> + Send,
+        V::Error: Into<fred::error::Error> + Send,
+    {
+        match self {
+            Self::Remote(client) => client
+                .eval(script, keys, args)
+                .await
+                .map_err(Error::from_fred),
+            #[cfg(feature = "embedded")]
+            Self::Embedded(client) => {
+                let args = args
+                    .try_into()
+                    .map_err(|e| Error::from_fred(e.into()))?
+                    .into_array();
+                let mut argv = Vec::with_capacity(2 + keys.len() + args.len());
+                argv.push(script.into());
+                argv.push(keys.len().to_string().into());
+                argv.extend(keys.into_iter().map(Into::into));
+                argv.extend(args);
+                client.run("EVAL", argv).await
+            }
+        }
+    }
 }
 
 pub(crate) async fn take(
-    connection: &ValkeyConnection,
+    connection: &RespConnection,
     key: String,
 ) -> Result<Option<String>, Error> {
-    connection
-        .client
-        .getdel(connection.state_key(key))
-        .await
-        .map_err(Error::from_fred)
+    let key = connection.state_key(key);
+    match &connection.client {
+        Transport::Remote(client) => client.getdel(key).await.map_err(Error::from_fred),
+        #[cfg(feature = "embedded")]
+        Transport::Embedded(client) => client.run("GETDEL", vec![key.into()]).await,
+    }
 }
 
-pub(crate) async fn get(
-    connection: &ValkeyConnection,
-    key: String,
-) -> Result<Option<String>, Error> {
-    connection
-        .client
-        .get(connection.state_key(key))
-        .await
-        .map_err(Error::from_fred)
+pub(crate) async fn get(connection: &RespConnection, key: String) -> Result<Option<String>, Error> {
+    connection.client.get(connection.state_key(key)).await
 }
 
 pub(crate) async fn get_many(
-    connection: &ValkeyConnection,
+    connection: &RespConnection,
     keys: Vec<String>,
 ) -> Result<Vec<Option<String>>, Error> {
-    connection
-        .client
-        .mget(connection.state_keys(keys))
-        .await
-        .map_err(Error::from_fred)
+    let key = connection.state_keys(keys);
+    match &connection.client {
+        Transport::Remote(client) => client.mget(key).await.map_err(Error::from_fred),
+        #[cfg(feature = "embedded")]
+        Transport::Embedded(client) => {
+            client
+                .run("MGET", key.into_iter().map(Into::into).collect())
+                .await
+        }
+    }
 }
 
-pub(crate) async fn delete(connection: &ValkeyConnection, key: String) -> Result<i64, Error> {
-    connection
-        .client
-        .del(connection.state_key(key))
-        .await
-        .map_err(Error::from_fred)
+pub(crate) async fn delete(connection: &RespConnection, key: String) -> Result<i64, Error> {
+    let key = connection.state_key(key);
+    match &connection.client {
+        Transport::Remote(client) => client.del(key).await.map_err(Error::from_fred),
+        #[cfg(feature = "embedded")]
+        Transport::Embedded(client) => client.run("DEL", vec![key.into()]).await,
+    }
 }
 
 pub(crate) async fn compare_delete(
-    connection: &ValkeyConnection,
+    connection: &RespConnection,
     key: String,
     expected: &str,
 ) -> Result<CompareDelete, Error> {
@@ -129,7 +223,7 @@ pub(crate) async fn compare_delete(
 }
 
 pub(crate) async fn eval_string<V>(
-    connection: &ValkeyConnection,
+    connection: &RespConnection,
     script: &'static str,
     keys: Vec<String>,
     args: V,
@@ -138,13 +232,10 @@ where
     V: TryInto<fred::types::MultipleValues> + Send,
     V::Error: Into<fred::error::Error> + Send,
 {
-    use fred::prelude::LuaInterface;
-
     connection
         .client
         .eval(script, connection.state_keys(keys), args)
         .await
-        .map_err(Error::from_fred)
 }
 
 #[cfg(test)]

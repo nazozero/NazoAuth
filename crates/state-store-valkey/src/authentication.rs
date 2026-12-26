@@ -1,4 +1,4 @@
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 use nazo_identity::TenantId;
 use serde_json::Value;
 
@@ -65,10 +65,10 @@ return raw
 
 #[derive(Clone, Debug)]
 pub struct AuthenticationStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl AuthenticationStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

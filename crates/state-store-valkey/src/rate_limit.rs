@@ -1,4 +1,4 @@
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 const INCREMENT_SCRIPT: &str = r#"
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
@@ -32,10 +32,10 @@ impl LoginFailureDimension {
 }
 #[derive(Clone, Debug)]
 pub struct RateLimitStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl RateLimitStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

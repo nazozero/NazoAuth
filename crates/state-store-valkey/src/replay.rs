@@ -1,4 +1,4 @@
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 use jiff::Timestamp;
 use nazo_auth::{DpopStateFuture, DpopStateStoreError, DpopStateStorePort};
 use nazo_identity::TenantId;
@@ -70,7 +70,7 @@ const FAPI_HTTP_SIGNATURE_FUTURE_SKEW_SECONDS: i64 = 5;
 
 #[derive(Clone, Debug)]
 pub struct ReplayStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl DpopReplayConsumption for ReplayStore {
@@ -135,7 +135,7 @@ impl DpopNonceStorage for ReplayStore {
 }
 
 impl ReplayStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

@@ -3,7 +3,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use fred::prelude::{KeysInterface, LuaInterface};
 use nazo_identity::{
     OrganizationId, RealmId, TenantContext, TenantDirectoryBinding, TenantDirectorySnapshot,
     TenantId, canonical_tenant_host,
@@ -11,7 +10,7 @@ use nazo_identity::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Error, ValkeyClient};
+use crate::{Error, RespClient};
 
 const CACHE_SCHEMA_VERSION: u8 = 2;
 const CACHE_INTEGRITY_MARKER: &str = "nazo-tenant-directory-cache-v2";
@@ -28,13 +27,13 @@ return 'stored'
 /// Deployment-wide cache for the public tenant routing directory.
 #[derive(Clone)]
 pub struct TenantDirectoryCache {
-    client: ValkeyClient,
+    client: RespClient,
     validated: Arc<Mutex<Option<ValidatedDirectorySnapshot>>>,
 }
 
 impl TenantDirectoryCache {
     #[must_use]
-    pub fn new(client: &ValkeyClient) -> Self {
+    pub fn new(client: &RespClient) -> Self {
         Self {
             client: client.clone(),
             validated: Arc::new(Mutex::new(None)),
@@ -46,8 +45,7 @@ impl TenantDirectoryCache {
             .client
             .client
             .get(self.client.deployment_key(SNAPSHOT_KEY))
-            .await
-            .map_err(Error::from_fred)?;
+            .await?;
         snapshot
             .map(|encoded| {
                 let mut validated = self
@@ -74,8 +72,7 @@ impl TenantDirectoryCache {
                 vec![self.client.deployment_key(SNAPSHOT_KEY)],
                 vec![encoded],
             )
-            .await
-            .map_err(Error::from_fred)?;
+            .await?;
         match reply.as_str() {
             "stored" => Ok(true),
             "unchanged" => Ok(false),
@@ -86,7 +83,7 @@ impl TenantDirectoryCache {
     }
 }
 
-// Keep one validated wire value. Every load still reads Valkey, so deletion,
+// Keep one validated wire value. Every load still reads the store, so deletion,
 // corruption and same-revision replacement are observed on the next poll.
 struct ValidatedDirectorySnapshot {
     encoded: String,

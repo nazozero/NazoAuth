@@ -1,11 +1,10 @@
-use fred::prelude::LuaInterface;
 use nazo_auth::{
     CibaAtomicResult, CibaPingClaimBatch, CibaPingDelivery, CibaPingFinishOutcome,
     CibaPingFinishResult, CibaPingNotificationStatus, CibaRequestState, CibaStatePortError,
     CibaStateStorePort, CibaStateVersion, CibaStoredRequest,
 };
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const SNAPSHOT_SCRIPT: &str = r#"
 local value = redis.call('GET', KEYS[1])
@@ -75,56 +74,57 @@ return 'applied'
 const CLAIM_DUE_PING_SCRIPT: &str = r#"
 local now = tonumber(ARGV[1])
 local lock_until = tonumber(ARGV[2])
-local limit = tonumber(ARGV[3])
-local prefix = ARGV[4]
-local members = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, limit)
 local deliveries = {}
-for _, member in ipairs(members) do
-  local state_key = prefix .. member
-  local raw = redis.call('GET', state_key)
-  if not raw then
-    redis.call('ZREM', KEYS[1], member)
-  else
-    local ok, state = pcall(cjson.decode, raw)
-    local notification = ok and state['ping_notification'] or nil
-    if ok and tonumber(state['expires_at'] or 0) <= now then
-      if notification then
-        notification['status'] = 'failed'
-        notification['next_attempt_at'] = nil
-        notification['client_notification_token'] = nil
+for i = 3, #ARGV do
+  local member = ARGV[i]
+  local score = redis.call('ZSCORE', KEYS[1], member)
+  if score and tonumber(score) <= now then
+    local state_key = KEYS[i - 1]
+    local raw = redis.call('GET', state_key)
+    if not raw then
+      redis.call('ZREM', KEYS[1], member)
+    else
+      local ok, state = pcall(cjson.decode, raw)
+      local notification = ok and state['ping_notification'] or nil
+      if ok and tonumber(state['expires_at'] or 0) <= now then
+        if notification then
+          notification['status'] = 'failed'
+          notification['next_attempt_at'] = nil
+          notification['client_notification_token'] = nil
+          state['ping_notification'] = notification
+          redis.call('SET', state_key, cjson.encode(state), 'KEEPTTL')
+        end
+        redis.call('ZREM', KEYS[1], member)
+      elseif notification
+        and notification['status'] == 'pending'
+        and notification['auth_req_id']
+        and notification['client_notification_token']
+        and tonumber(notification['next_attempt_at'] or 0) <= now then
+        notification['attempts'] = tonumber(notification['attempts'] or 0) + 1
+        notification['next_attempt_at'] = lock_until
         state['ping_notification'] = notification
         redis.call('SET', state_key, cjson.encode(state), 'KEEPTTL')
+        redis.call('ZADD', KEYS[1], lock_until, member)
+        table.insert(deliveries, {
+          auth_req_id_hash = member,
+          auth_req_id = notification['auth_req_id'],
+          endpoint = notification['endpoint'],
+          client_notification_token = notification['client_notification_token'],
+          attempts = notification['attempts'],
+          expires_at = state['expires_at']
+        })
+      elseif notification
+        and notification['status'] == 'pending'
+        and tonumber(notification['next_attempt_at'] or 0) > now then
+        redis.call('ZADD', KEYS[1], tonumber(notification['next_attempt_at']), member)
+      else
+        redis.call('ZREM', KEYS[1], member)
       end
-      redis.call('ZREM', KEYS[1], member)
-    elseif notification
-      and notification['status'] == 'pending'
-      and notification['auth_req_id']
-      and notification['client_notification_token']
-      and tonumber(notification['next_attempt_at'] or 0) <= now then
-      notification['attempts'] = tonumber(notification['attempts'] or 0) + 1
-      notification['next_attempt_at'] = lock_until
-      state['ping_notification'] = notification
-      redis.call('SET', state_key, cjson.encode(state), 'KEEPTTL')
-      redis.call('ZADD', KEYS[1], lock_until, member)
-      table.insert(deliveries, {
-        auth_req_id_hash = member,
-        auth_req_id = notification['auth_req_id'],
-        endpoint = notification['endpoint'],
-        client_notification_token = notification['client_notification_token'],
-        attempts = notification['attempts'],
-        expires_at = state['expires_at']
-      })
-    elseif notification
-      and notification['status'] == 'pending'
-      and tonumber(notification['next_attempt_at'] or 0) > now then
-      redis.call('ZADD', KEYS[1], tonumber(notification['next_attempt_at']), member)
-    else
-      redis.call('ZREM', KEYS[1], member)
     end
   end
 end
-if #deliveries == 0 then return {#members, '[]'} end
-return {#members, cjson.encode(deliveries)}
+if #deliveries == 0 then return '[]' end
+return cjson.encode(deliveries)
 "#;
 
 const FINISH_PING_SCRIPT: &str = r#"
@@ -159,11 +159,11 @@ return 'applied'
 
 #[derive(Clone, Debug)]
 pub struct CibaStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl CibaStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -215,8 +215,7 @@ impl CibaStore {
                 self.connection.state_keys(vec![keys::ciba(auth_req_id)]),
                 Vec::<String>::new(),
             )
-            .await
-            .map_err(Error::from_fred)?;
+            .await?;
         let Some((raw, deadline)) = snapshot else {
             return Ok(None);
         };
@@ -322,21 +321,36 @@ impl CibaStore {
         lock_until: i64,
         limit: usize,
     ) -> Result<CibaPingClaimBatch, Error> {
-        let (scanned, raw): (usize, String) = self
+        // Declare every accessed key. Candidates can move between selection and
+        // claim, so only the script can decide whether a lease is still due.
+        let queue = self.connection.state_key(keys::ciba_ping_queue());
+        let members = self
             .connection
             .client
-            .eval(
-                CLAIM_DUE_PING_SCRIPT,
-                self.connection.state_keys(vec![keys::ciba_ping_queue()]),
-                vec![
-                    now.to_string(),
-                    lock_until.to_string(),
-                    limit.to_string(),
-                    format!("{}oauth:ciba:", self.connection.state_prefix()),
-                ],
-            )
-            .await
-            .map_err(Error::from_fred)?;
+            .due_members(queue.clone(), now, limit)
+            .await?;
+        let scanned = members.len();
+        if scanned == 0 {
+            return Ok(CibaPingClaimBatch {
+                scanned,
+                deliveries: Vec::new(),
+            });
+        }
+        let mut keys = Vec::with_capacity(scanned + 1);
+        keys.push(queue);
+        keys.extend(
+            members
+                .iter()
+                .map(|member| self.connection.state_key(keys::ciba_from_hash(member))),
+        );
+        let mut args = Vec::with_capacity(scanned + 2);
+        args.extend([now.to_string(), lock_until.to_string()]);
+        args.extend(members);
+        let raw: String = self
+            .connection
+            .client
+            .eval(CLAIM_DUE_PING_SCRIPT, keys, args)
+            .await?;
         Ok(CibaPingClaimBatch {
             scanned,
             deliveries: serde_json::from_str(&raw).map_err(serialization_error)?,
