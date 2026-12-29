@@ -1,0 +1,4 @@
+volumes:
+  postgres_data:
+    external: true
+    name: ${NAZOAUTH_POSTGRES_VOLUME:?set the name of the existing PostgreSQL volume}

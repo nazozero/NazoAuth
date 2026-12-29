@@ -21,7 +21,8 @@ NazoAuth 原生宿主提供两条部署契约：源码开发使用 Compose；独
 - Docker Engine，或兼容 Compose 的容器运行时；
 - Docker Compose v2。
 
-新建的单机部署默认使用 PostgreSQL 和嵌入式 Nazo-State。已有 Valkey 部署请保留原
+已有 PostgreSQL 18 卷请在启动新版本前先[离线升级](#postgresql-18-到-19)。
+新建单机部署默认使用 PostgreSQL 19 和嵌入式 Nazo-State。已有 Valkey 部署请保留原
 Compose 项目名和凭据，按下文的 Valkey 方式启动。在仓库根目录执行：
 
 ```sh
@@ -117,6 +118,55 @@ curl --fail --header 'Host: auth.example.com' http://127.0.0.1:8000/health
 新数据库没有管理员时，正式受管流程通过 `nazoauthctl admin create` 调用目标 runtime
 内的 `nazoauth admin-provision` 一次性命令。凭据只通过 controller 的受保护凭据路径交付；
 授权服务器不提供 HTTP 初始化路由，也不提供后端内嵌初始化页面。
+
+### PostgreSQL 18 到 19
+
+PostgreSQL 19 镜像发现默认卷中的 18 集群时会拒绝初始化。对于标准 Compose 数据库及
+两个预设角色，使用新卷迁移。保留项目名、凭据、签名密钥包装根、状态 epoch 和原有
+短期状态存储。停止其他写入方，验证期间保持流量关闭。
+
+在旧版源码目录中保持 PostgreSQL 18 运行，备份目录应位于构建上下文之外，仅限本人访问。
+保留旧版源码以便回滚。以下命令在同一 POSIX shell 中执行，任一步骤失败立即停止。
+将 `COMPOSE_FILE` 设为当前部署使用的文件列表，按原顺序用冒号分隔。
+
+```sh
+set -eu
+umask 077
+export COMPOSE_FILE="${COMPOSE_FILE:-compose.yml}"
+backup=$(mktemp -d "$HOME/nazo-pg18.XXXXXXXX")
+check_data() {
+  docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U nazoauth_lifecycle -d oauth \
+    -c 'SELECT version FROM __diesel_schema_migrations ORDER BY version;
+        SELECT id, slug, status FROM tenants ORDER BY id;
+        SELECT count(*) FROM users;'
+}
+docker compose stop server
+check_data >"$backup/before"
+docker compose exec -T postgres pg_dump -Fc -U nazoauth_lifecycle -d oauth >"$backup/oauth.dump"
+docker compose down
+```
+
+切换到新版源码，仅启动 PostgreSQL，先初始化两个预设角色，避免应用迁移与恢复同时进行。
+已有 Valkey 部署请在这一步前设置 `COMPOSE_FILE=compose.yml:compose.valkey.yml`。
+
+```sh
+export NAZOAUTH_POSTGRES_VOLUME="nazo-pg19-$(openssl rand -hex 12)"
+docker volume create "$NAZOAUTH_POSTGRES_VOLUME"
+export COMPOSE_FILE="$COMPOSE_FILE:compose.postgres-volume.yml"
+docker compose up -d --build --wait postgres
+docker compose exec -T postgres pg_restore --single-transaction -U nazoauth_lifecycle -d oauth <"$backup/oauth.dump"
+check_data >"$backup/after"
+cmp "$backup/before" "$backup/after"
+```
+
+另外核对项目关键记录。将 `NAZOAUTH_POSTGRES_VOLUME` 和 `COMPOSE_FILE` 的实际值保存到
+原部署配置，后续每次调用都要沿用。显式指定 `-f` 时，最后加上
+`-f compose.postgres-volume.yml`。外部卷必须已存在。执行
+`docker compose up -d --build` 并验证 `/health` 后再恢复流量。按数据库数据的保护要求保管备份。
+
+在产生新写入前回滚，先执行 `docker compose down`，再切回旧版源码及原 Compose 环境和文件，
+执行 `docker compose up -d --build` 重新使用保留的 18 卷并核对数据。恢复写入后直接切回
+会丢失新变更，应按[协调恢复流程](ha-operations.md#state-epoch-and-restore-boundary)操作。
 
 ## 独立 Direct TLS
 
