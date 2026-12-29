@@ -4,6 +4,8 @@ services:
   runtime-init:
     image: docker.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     user: "0:0"
+    environment:
+      VALKEY_PASSWORD_SET: "${NAZOAUTH_VALKEY_PASSWORD:+1}"
     volumes:
       - avatars_data:/state/avatars
       - generated_secrets:/state/secrets
@@ -11,7 +13,17 @@ services:
       - instance_data:/state/instance
       - ui_data:/state/ui
       - operator_state:/state/operator
-    command: ["sh", "-euc", "chown -R 10001:10001 /state/*; chmod 0700 /state/*"]
+      - nazo_state:/state/nazo-state
+    command:
+      - sh
+      - -euc
+      - |
+        if [ -n "$$VALKEY_PASSWORD_SET" ]; then
+          echo 'NAZOAUTH_VALKEY_PASSWORD is set. Use docker compose -f compose.yml -f compose.valkey.yml for Valkey.' >&2
+          exit 1
+        fi
+        chown -R 10001:10001 /state/*
+        chmod 0700 /state/*
     networks:
       nazo_oauth_net:
 
@@ -26,8 +38,8 @@ services:
       SIGNING_KEY_ENCRYPTION_KEY_ID: ${NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY_ID:?set the deployment signing-key wrapping identifier}
       SIGNING_KEY_ENCRYPTION_KEY: ${NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY:?set the deployment unpadded base64url 32-byte signing-key wrapping root}
       DATABASE_URL: "postgresql://nazoauth:${NAZOAUTH_POSTGRES_PASSWORD:?set the URL-safe PostgreSQL runtime password using only RFC 3986 unreserved characters}@postgres:5432/oauth"
-      VALKEY_URL: "redis://default:${NAZOAUTH_VALKEY_PASSWORD:?set a URL-safe Valkey password using only RFC 3986 unreserved characters}@valkey:6379/0"
-      VALKEY_STATE_EPOCH: ${NAZOAUTH_VALKEY_STATE_EPOCH:?set a new UUID for first deployment and every restored Valkey state boundary}
+      VALKEY_URL: file:///var/lib/nazo_oauth/state
+      VALKEY_STATE_EPOCH: ${NAZOAUTH_VALKEY_STATE_EPOCH:?set a new UUIDv7 for first deployment and every restored state boundary}
       PUBLIC_BASE_URL: ${NAZOAUTH_PUBLIC_BASE_URL:-http://127.0.0.1:8000}
       TRANSPORT_MODE: ${NAZOAUTH_TRANSPORT_MODE:-loopback-http}
       TRUSTED_PROXY_CIDRS: ${NAZOAUTH_TRUSTED_PROXY_CIDRS:-}
@@ -38,14 +50,13 @@ services:
       - bootstrap_data:/var/lib/nazo_oauth/bootstrap
       - instance_data:/var/lib/nazo_oauth/instance
       - ui_data:/var/lib/nazo_oauth/ui
+      - nazo_state:/var/lib/nazo_oauth/state
     ports:
       - "${NAZOAUTH_BIND_ADDRESS:-127.0.0.1}:${NAZOAUTH_PORT:-8000}:8000"
     depends_on:
       runtime-init:
         condition: service_completed_successfully
       postgres:
-        condition: service_healthy
-      valkey:
         condition: service_healthy
       tenant-bootstrap:
         condition: service_completed_successfully
@@ -59,14 +70,18 @@ services:
       dockerfile: Containerfile
       target: development-runtime
     environment:
+      DATA_DIR: /var/lib/nazo_oauth
       SIGNING_KEY_ENCRYPTION_KEY_ID: ${NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY_ID:?set the deployment signing-key wrapping identifier}
       SIGNING_KEY_ENCRYPTION_KEY: ${NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY:?set the deployment unpadded base64url 32-byte signing-key wrapping root}
       DATABASE_URL: "postgresql://nazoauth_lifecycle:${NAZOAUTH_POSTGRES_LIFECYCLE_PASSWORD:?set the URL-safe PostgreSQL lifecycle password using only RFC 3986 unreserved characters}@postgres:5432/oauth"
       NAZOAUTH_MIGRATION_RUNTIME_ROLE: nazoauth
       PUBLIC_BASE_URL: ${NAZOAUTH_PUBLIC_BASE_URL:-http://127.0.0.1:8000}
     volumes:
+      - generated_secrets:/var/lib/nazo_oauth/secrets
       - operator_state:/var/lib/nazoauth/operator-state
     depends_on:
+      runtime-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     networks:
@@ -79,10 +94,13 @@ services:
       dockerfile: Containerfile
       target: development-runtime
     environment:
+      DATA_DIR: /var/lib/nazo_oauth
       SIGNING_KEY_ENCRYPTION_KEY_ID: ${NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY_ID:?set the deployment signing-key wrapping identifier}
       SIGNING_KEY_ENCRYPTION_KEY: ${NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY:?set the deployment unpadded base64url 32-byte signing-key wrapping root}
       DATABASE_URL: "postgresql://nazoauth_lifecycle:${NAZOAUTH_POSTGRES_LIFECYCLE_PASSWORD:?set the URL-safe PostgreSQL lifecycle password using only RFC 3986 unreserved characters}@postgres:5432/oauth"
       PUBLIC_BASE_URL: ${NAZOAUTH_PUBLIC_BASE_URL:-http://127.0.0.1:8000}
+    volumes:
+      - generated_secrets:/var/lib/nazo_oauth/secrets
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -111,37 +129,9 @@ services:
     networks:
       nazo_oauth_net:
 
-  valkey:
-    image: docker.io/valkey/valkey:9.1.3-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
-    restart: unless-stopped
-    environment:
-      VALKEY_PASSWORD: "${NAZOAUTH_VALKEY_PASSWORD:?set a URL-safe Valkey password using only RFC 3986 unreserved characters}"
-    command:
-      - sh
-      - -euc
-      - |
-        case "$$VALKEY_PASSWORD" in
-          ''|*[!A-Za-z0-9._~-]*) echo 'Valkey password must be URL-safe' >&2; exit 1 ;;
-        esac
-        umask 077
-        printf 'requirepass %s\nsave 60 1\nloglevel warning\n' "$$VALKEY_PASSWORD" > /run/valkey/nazoauth.conf
-        unset VALKEY_PASSWORD
-        exec valkey-server /run/valkey/nazoauth.conf
-    tmpfs:
-      - /run/valkey:rw,noexec,nosuid,size=64k,mode=0700
-    volumes:
-      - valkey_data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "VALKEYCLI_AUTH=$$VALKEY_PASSWORD valkey-cli ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    networks:
-      nazo_oauth_net:
-
 volumes:
   postgres_data:
-  valkey_data:
+  nazo_state:
   avatars_data:
   bootstrap_data:
   ui_data:
