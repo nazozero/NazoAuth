@@ -289,7 +289,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1746,9 +1745,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2945,8 +2946,9 @@ dependencies = [
 
 [[package]]
 name = "nazo-linux-io"
-version = "0.1.2"
-source = "git+https://github.com/nazozero/nazo-state.git?rev=a8c7bc50a74614ded5dae6f0615c81fb3c1598e9#a8c7bc50a74614ded5dae6f0615c81fb3c1598e9"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "318fd4f6426c5d0e76ed6965ecea28275815d805cd1bfa52c7f520f902575e14"
 dependencies = [
  "libc",
 ]
@@ -3432,11 +3434,13 @@ dependencies = [
 
 [[package]]
 name = "nazo-state"
-version = "0.1.2"
-source = "git+https://github.com/nazozero/nazo-state.git?rev=a8c7bc50a74614ded5dae6f0615c81fb3c1598e9#a8c7bc50a74614ded5dae6f0615c81fb3c1598e9"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9364a823c5351fca85b8d42ad6d5d6249a4af1e5a0cf297661d126f9213f02ab"
 dependencies = [
  "ahash",
  "crc32fast",
+ "getrandom 0.3.4",
  "hashbrown",
  "nazo-linux-io",
  "parking_lot 0.13.0",
@@ -3444,8 +3448,10 @@ dependencies = [
  "roaring",
  "rtrb",
  "rustc_apfloat",
+ "rustix 1.1.6",
  "serde",
  "smallvec",
+ "web-time",
  "xxhash-rust",
 ]
 
@@ -6083,6 +6089,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
+ "serde",
  "wasm-bindgen",
 ]
 

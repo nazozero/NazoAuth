@@ -1,6 +1,6 @@
 #![cfg(feature = "embedded")]
 use nazo_identity::TenantId;
-use nazo_valkey::{ReplayStore, RespClient};
+use nazo_valkey::{RateDimension, RateLimitStore, ReplayStore, RespClient};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -25,8 +25,16 @@ async fn embedded_replay_is_atomic_scoped_and_durable() {
     assert!(!store.consume_jar("client", "expired", 1).await.unwrap());
     assert!(store.consume_dpop("key", "id", 120).await.unwrap());
     assert!(!store.consume_dpop("key", "id", 120).await.unwrap());
-    store.issue_dpop_nonce("nonce", 120).await.unwrap();
-    assert!(store.validate_dpop_nonce("nonce").await.unwrap());
+    let nonce = Uuid::now_v7().to_string();
+    store.issue_dpop_nonce(&nonce, 120).await.unwrap();
+    assert!(store.validate_dpop_nonce(&nonce).await.unwrap());
+    assert_eq!(
+        RateLimitStore::new(&client.for_tenant(tenant))
+            .increment(RateDimension::Token, "subject", 120)
+            .await
+            .unwrap(),
+        1
+    );
     let other = TenantId::new(Uuid::now_v7()).unwrap();
     assert!(
         ReplayStore::new(&client.for_tenant(other))
@@ -37,11 +45,22 @@ async fn embedded_replay_is_atomic_scoped_and_durable() {
     drop(store);
     drop(client);
     let client = open().await.unwrap();
+    let connection = client.for_tenant(tenant);
+    let store = ReplayStore::new(&connection);
     assert!(
-        !ReplayStore::new(&client.for_tenant(tenant))
+        !store
             .consume_jar("client", "proof", deadline)
             .await
             .unwrap()
+    );
+    assert!(!store.consume_dpop("key", "id", 120).await.unwrap());
+    assert!(store.validate_dpop_nonce(&nonce).await.unwrap());
+    assert_eq!(
+        RateLimitStore::new(&connection)
+            .increment(RateDimension::Token, "subject", 120)
+            .await
+            .unwrap(),
+        2
     );
 }
 

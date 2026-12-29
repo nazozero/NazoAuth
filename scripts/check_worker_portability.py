@@ -10,7 +10,7 @@ FORBIDDEN_PACKAGES = {
     "nazo-oauth-server-object-store",
     "actix-web", "actix-http", "actix-server", "axum", "hyper", "reqwest",
     "diesel", "diesel-async", "tokio-postgres", "rusqlite", "libsqlite3-sys",
-    "fred", "redis", "rustls", "native-tls", "openssl-sys", "aws-lc-sys",
+    "fred", "nazo-state", "redis", "rustls", "native-tls", "openssl-sys", "aws-lc-sys",
     "process-wrap",
 }
 FORBIDDEN_TOKIO_FEATURES = {"full", "rt", "rt-multi-thread", "net", "process", "fs", "time", "signal"}

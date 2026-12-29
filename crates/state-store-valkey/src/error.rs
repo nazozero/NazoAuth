@@ -8,7 +8,7 @@ pub enum ErrorKind {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("RESP {kind:?}: {message}")]
+#[error("transient state {kind:?}: {message}")]
 pub struct Error {
     kind: ErrorKind,
     message: String,

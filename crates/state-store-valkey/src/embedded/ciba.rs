@@ -9,19 +9,18 @@ use nazo_state::native::{encode_sorted_set, sorted_set_members, sorted_set_strea
 
 // The request and its due index always share a single WAL transaction.
 fn schedule(queue: Row<'_>, member: &str, due: Option<i64>) -> io::Result<Edit> {
-    if queue.is_none() && due.is_none() {
+    let value = queue.map(|e| e.value);
+    let member = member.as_bytes();
+    let score = due.map(|at| at as f64);
+    // Poll requests normally have no due entry, even in a busy ping queue.
+    if sorted_set_stream(value)?.score(member)? == score {
         return Ok(Change::Keep);
     }
-    let mut entries = sorted_set_members(queue.map(|e| e.value), false)?;
-    match due {
-        Some(at) => {
-            entries.insert(member.as_bytes(), at as f64);
-        }
-        None => {
-            if entries.remove(member.as_bytes()).is_none() {
-                return Ok(Change::Keep);
-            }
-        }
+    let mut entries = sorted_set_members(value, false)?;
+    if let Some(score) = score {
+        entries.insert(member, score);
+    } else {
+        entries.remove(member);
     }
     encode_sorted_set(entries)
 }
@@ -168,6 +167,7 @@ impl Embedded {
                 .transaction(keys, move |rows, edits| {
                     let mut index = sorted_set_members(rows[0].map(|e| e.value), false)?;
                     let mut deliveries = Vec::new();
+                    let mut changed = false;
                     for (i, member) in candidates.iter().enumerate() {
                         // Recheck after selection. A different worker may have won the lease.
                         let Some(&score) = index.get(member.as_bytes()) else {
@@ -177,6 +177,7 @@ impl Embedded {
                             continue;
                         }
                         index.remove(member.as_bytes());
+                        changed = true;
                         let Some(entry) = rows[i + 1] else { continue };
                         let Ok(mut state) = json::<CibaRequestState>(entry.value) else {
                             // A malformed candidate must not block later deliveries.
@@ -220,7 +221,9 @@ impl Embedded {
                             expires_at: entry.expires_at,
                         };
                     }
-                    edits[0] = encode_sorted_set(index)?;
+                    if changed {
+                        edits[0] = encode_sorted_set(index)?;
+                    }
                     Ok(deliveries)
                 })
                 .await?;

@@ -1,4 +1,4 @@
-//! Standalone Redis-compatible RESP storage mechanisms for NazoAuth.
+//! Transient state for NazoAuth using embedded Nazo-State or standalone RESP.
 
 mod authentication;
 mod authorization;

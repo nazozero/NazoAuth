@@ -10,8 +10,7 @@ use uuid::Uuid;
 
 use crate::Error;
 
-/// One initialized RESP client shared by every tenant in a
-/// deployment.
+/// One transient-state backend shared by every tenant in a deployment.
 #[derive(Clone)]
 pub struct RespClient {
     pub(crate) client: Transport,
@@ -32,8 +31,17 @@ pub(crate) enum Transport {
     Embedded(crate::embedded::Embedded),
 }
 
+fn require_standalone(server: &ServerConfig) -> Result<(), Error> {
+    if !matches!(server, ServerConfig::Centralized { .. }) {
+        return Err(Error::unexpected(
+            "multi-key state transitions require a standalone RESP server",
+        ));
+    }
+    Ok(())
+}
+
 impl RespClient {
-    /// Open a single-process synchronous WAL store. Use one client per deployment.
+    /// Open an exclusive WAL store. Writes return after OS write, with periodic sync.
     #[cfg(feature = "embedded")]
     pub async fn open_embedded(
         path: impl AsRef<std::path::Path>,
@@ -56,6 +64,7 @@ impl RespClient {
         deployment_id: &str,
         state_epoch: Uuid,
     ) -> Result<Self, Error> {
+        require_standalone(&client.client_config().server)?;
         Ok(Self {
             client: Transport::Remote(client),
             namespace: deployment_namespace(deployment_id, state_epoch)?,
@@ -70,11 +79,7 @@ impl RespClient {
     ) -> Result<Self, Error> {
         let namespace = deployment_namespace(deployment_id, state_epoch)?;
         let config = Config::from_url(url).map_err(Error::from_fred)?;
-        if !matches!(config.server, ServerConfig::Centralized { .. }) {
-            return Err(Error::unexpected(
-                "only standalone RESP topology is supported by reviewed multi-key scripts",
-            ));
-        }
+        require_standalone(&config.server)?;
         let mut builder = Builder::from_config(config);
         builder.with_performance_config(|performance: &mut PerformanceConfig| {
             performance.default_command_timeout = command_timeout;
@@ -95,7 +100,7 @@ impl RespClient {
     pub fn for_tenant(&self, tenant_id: TenantId) -> RespConnection {
         RespConnection {
             client: self.client.clone(),
-            namespace: format!("{}tenant:{}:", self.namespace, tenant_id.as_uuid()),
+            namespace: tenant_namespace(&self.namespace, tenant_id),
         }
     }
 
@@ -118,10 +123,10 @@ impl RespConnection {
         state_epoch: Uuid,
         tenant_id: TenantId,
     ) -> Result<Self, Error> {
-        Ok(Self {
-            client: Transport::Remote(client),
-            namespace: state_namespace(deployment_id, state_epoch, tenant_id)?,
-        })
+        Ok(
+            RespClient::from_existing_client(client, deployment_id, state_epoch)?
+                .for_tenant(tenant_id),
+        )
     }
 
     pub async fn connect(
@@ -138,7 +143,7 @@ impl RespConnection {
         )
     }
 
-    /// Performs a real round trip used by readiness probes.
+    /// Checks the remote endpoint or local WAL and maintenance task.
     pub async fn health_check(&self) -> Result<(), Error> {
         health_check(&self.client).await
     }
@@ -173,16 +178,8 @@ pub(crate) fn deployment_namespace(
     Ok(format!("nazo:state:v1:{deployment_id}:{state_epoch}:"))
 }
 
-pub(crate) fn state_namespace(
-    deployment_id: &str,
-    state_epoch: Uuid,
-    tenant_id: TenantId,
-) -> Result<String, Error> {
-    Ok(format!(
-        "{}tenant:{}:",
-        deployment_namespace(deployment_id, state_epoch)?,
-        tenant_id.as_uuid()
-    ))
+pub(crate) fn tenant_namespace(deployment: &str, tenant: TenantId) -> String {
+    format!("{deployment}tenant:{}:", tenant.as_uuid())
 }
 
 async fn health_check(client: &Transport) -> Result<(), Error> {

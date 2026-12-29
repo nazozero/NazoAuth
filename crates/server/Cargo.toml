@@ -18,6 +18,7 @@ path = "examples/mdoc_http_performance/main.rs"
 test = false
 
 [features]
+default = ["embedded-state"]
 embedded-state = ["nazo-valkey/embedded"]
 
 [dependencies]

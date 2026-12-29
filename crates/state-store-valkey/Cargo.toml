@@ -12,7 +12,7 @@ test-support = []
 embedded = ["dep:nazo-state", "dep:tokio"]
 
 [dependencies]
-nazo-state = { git = "https://github.com/nazozero/nazo-state.git", rev = "a8c7bc50a74614ded5dae6f0615c81fb3c1598e9", default-features = false, features = ["fixed-clock"], optional = true }
+nazo-state = { version = "0.2.0", default-features = false, features = ["fixed-clock"], optional = true }
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
 blake3.workspace = true
 fred = { workspace = true, features = ["i-scripts"] }

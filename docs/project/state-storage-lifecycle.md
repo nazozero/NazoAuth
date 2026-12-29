@@ -2,7 +2,7 @@
 
 Expiry is checked at use. Physical reclamation must not grant or revoke authority.
 
-This guide describes PostgreSQL and Valkey state ownership. Storage choices follow transaction, recovery and replay-protection requirements.
+This guide describes PostgreSQL and transient-state ownership. Storage choices follow transaction, recovery and replay-protection requirements.
 
 ## PostgreSQL ownership
 
@@ -31,9 +31,14 @@ rollback reuses the connection; an open or broken transaction is discarded.
 |安全审计与投递事实|`identity_security_events`, `scim_audit_events`, `scim_security_events`, `scim_security_event_receipts`, `backchannel_logout_deliveries`, `security_audit_events`, `security_audit_chain_entries`, `security_audit_chain_state`|PG；普通审计事件/链条目 ACK 后释放；decision 的审计载荷确认后压缩，消费凭据仍留到安全截止。SCIM 有独立保留/订阅回执，投递有重试/租约。checkpoint 不按业务 TTL 删除。|`crates/persistence-postgres/src/repositories/audit_ledger.rs`|
 |适配器版本元数据|`__diesel_schema_migrations`|PG；schema 版本，不是业务模型。|`migrations/`|
 
-## Valkey transient state
+## Transient state
 
-Valkey owns the following transient state and expires it independently of the SQL maintenance worker.
+The native server stores transient state in embedded Nazo-State by default.
+One process owns the directory. WriteStore publishes after a complete OS write.
+The adapter synchronizes dirty WAL data about once a second and sweeps
+expired keys and checkpoints once a minute. Multiple
+processes require one shared standalone RESP service. Both backends enforce
+expiry independently of the SQL maintenance worker. See [configuration](../operations/configuration.md#transient-state).
 
 |模型|TTL/消费所有者|
 |---|---|
@@ -56,7 +61,7 @@ No worker writes an “expired” status to make a credential invalid. Every use
 
 High-rate protocol receipts use the 60-second cycle to limit expired resident rows. Required evidence is never discarded by a timer before acknowledgement. Optional/Disabled audit exports can accumulate retained records throughout a receiver outage.
 
-TTL moves physical expiry into Valkey; it does not remove the logical live-state cost or make asynchronous replication durable. Local memory is appropriate for request values and reconstructible projections, not a replacement for shared one-use or revocation authority. At rate λ and necessary retention T, approximately λ×T records can be legitimate live state. Expired eligible backlog, retained live records, dead tuples waiting for vacuum and reusable physical high-water space must be measured separately.
+The selected backend handles physical expiry. TTL does not remove the logical live-state cost or make asynchronous replication durable. Local memory is appropriate for request values and reconstructible projections, not a replacement for shared one-use or revocation authority. At rate λ and necessary retention T, approximately λ×T records can be legitimate live state. Expired eligible backlog, retained live records, dead tuples waiting for vacuum and reusable physical high-water space must be measured separately.
 
 ## Compact retained state
 

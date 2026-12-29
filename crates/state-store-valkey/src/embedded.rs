@@ -1,7 +1,7 @@
-//! Direct access to the synchronous WAL store. Only operations that can
-//! wait for a durability barrier leave the async executor.
+//! Direct reads and native transactions. Writes wait for OS acceptance of the
+//! complete WAL frame. Periodic synchronization runs outside the request path.
 use crate::{Error, ErrorKind};
-use nazo_state::{Change, DurableStore, EntryRef, FixedClock};
+use nazo_state::{Change, EntryRef, FixedClock, WriteStore};
 use std::{
     io,
     path::PathBuf,
@@ -22,7 +22,7 @@ type Edit = Change<Vec<u8>>;
 
 #[derive(Clone)]
 pub(crate) struct Embedded {
-    store: Arc<DurableStore>,
+    store: Arc<WriteStore>,
     maintenance: Arc<tokio::task::JoinHandle<io::Result<()>>>,
     timeout: Duration,
 }
@@ -66,8 +66,8 @@ fn expires(ttl: u64) -> io::Result<Instant> {
     if ttl == 0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Instant::now()
-        .checked_add(Duration::from_secs(ttl))
+    let (_, now) = FixedClock::shared().sample().ok_or_else(invalid)?;
+    now.checked_add(Duration::from_secs(ttl))
         .ok_or(io::ErrorKind::InvalidInput.into())
 }
 
@@ -83,25 +83,48 @@ fn encode(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|_| invalid())
 }
 
-// Expiration is enforced on access. Replay keys are rarely accessed again,
-// so reclaim them and compact the WAL outside the request path.
-async fn maintain(store: std::sync::Weak<DurableStore>) -> io::Result<()> {
+async fn maintain(store: std::sync::Weak<WriteStore>) -> io::Result<()> {
+    let mut synced = 0;
+    let mut last_checkpoint = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
     loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tick.tick().await;
         let Some(db) = store.upgrade() else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || {
-            db.sweep(usize::MAX)?;
-            db.checkpoint()
+        let written = db.written_prefix()?.sequence();
+        let checkpoint = last_checkpoint.elapsed() >= Duration::from_secs(60);
+        if written == synced && !checkpoint {
+            continue;
+        }
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            if written != synced {
+                db.sync()?;
+            }
+            if checkpoint {
+                // Replay keys usually expire without another read.
+                db.sweep(usize::MAX)?;
+                if let Err(error) = db.checkpoint()
+                    && error.kind() != io::ErrorKind::WouldBlock
+                {
+                    return Err(error);
+                }
+            }
+            Ok(())
         })
         .await??;
+        synced = written;
+        if checkpoint {
+            last_checkpoint = Instant::now();
+        }
     }
 }
 
 impl Embedded {
     pub(crate) async fn open(path: PathBuf, timeout: Duration) -> Result<Self, Error> {
-        let store = tokio::task::spawn_blocking(move || DurableStore::open(path))
+        let store = tokio::task::spawn_blocking(move || WriteStore::open(path))
             .await
             .map_err(|_| Error::embedded(ErrorKind::Unavailable))?
             .map_err(store_error)?;
@@ -118,12 +141,12 @@ impl Embedded {
         if self.maintenance.is_finished() {
             return Err(Error::embedded(ErrorKind::Unavailable));
         }
-        self.store.durability_barrier().map_err(store_error)
+        self.store.written_prefix().map(|_| ()).map_err(store_error)
     }
 
     async fn write<T: Send + 'static>(
         &self,
-        run: impl FnOnce(&DurableStore) -> io::Result<T> + Send + 'static,
+        run: impl FnOnce(&WriteStore) -> io::Result<T> + Send + 'static,
     ) -> Result<T, Error> {
         let store = self.store.clone();
         let mut task = tokio::task::spawn_blocking(move || run(&store));

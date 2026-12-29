@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! RESP composition adapter for the backend-neutral authorization server.
+//! Embedded Nazo-State and RESP bindings for the authorization server.
 //!
 //! This crate owns tenant namespace binding and translation into semantic
 //! transient-state ports. Persistent storage is
