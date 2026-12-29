@@ -39,7 +39,7 @@ class PersistenceGraphTests(unittest.TestCase):
     def test_storage_technology_isolation_is_not_relaxed(self) -> None:
         for package in ("nazo-oauth-server", "nazo-key-management", "nazo-identity"):
             forbidden = GRAPH.forbidden_graph_dependencies(package)
-            for dependency in ("nazo-postgres", "diesel", "diesel-async", "pq-sys", "tokio-postgres", "fred", "nazo-valkey", "rust-s3", "aws-sdk-s3"):
+            for dependency in ("nazo-postgres", "diesel", "diesel-async", "pq-sys", "tokio-postgres", "fred", "nazo-state", "nazo-valkey", "rust-s3", "aws-sdk-s3"):
                 self.assertIn(dependency, forbidden)
         self.assertIn("nazo-oauth-server-object-store", GRAPH.forbidden_graph_dependencies("nazo-oauth-server"))
         self.assertIn("nazo-postgres", GRAPH.forbidden_graph_dependencies("nazo-oauth-server-valkey"))

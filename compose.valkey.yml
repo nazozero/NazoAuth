@@ -1,0 +1,41 @@
+services:
+  runtime-init:
+    environment:
+      VALKEY_PASSWORD_SET: ""
+  server:
+    environment:
+      VALKEY_URL: "redis://default:${NAZOAUTH_VALKEY_PASSWORD:?set a URL-safe Valkey password using only RFC 3986 unreserved characters}@valkey:6379/0"
+    depends_on:
+      valkey:
+        condition: service_healthy
+
+  valkey:
+    image: docker.io/valkey/valkey:9.1.3-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+    restart: unless-stopped
+    environment:
+      VALKEY_PASSWORD: "${NAZOAUTH_VALKEY_PASSWORD:?set a URL-safe Valkey password using only RFC 3986 unreserved characters}"
+    command:
+      - sh
+      - -euc
+      - |
+        case "$$VALKEY_PASSWORD" in
+          ''|*[!A-Za-z0-9._~-]*) echo 'Valkey password must be URL-safe' >&2; exit 1 ;;
+        esac
+        umask 077
+        printf 'requirepass %s\nsave 60 1\nloglevel warning\n' "$$VALKEY_PASSWORD" > /run/valkey/nazoauth.conf
+        unset VALKEY_PASSWORD
+        exec valkey-server /run/valkey/nazoauth.conf
+    tmpfs:
+      - /run/valkey:rw,noexec,nosuid,size=64k,mode=0700
+    volumes:
+      - valkey_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "VALKEYCLI_AUTH=$$VALKEY_PASSWORD valkey-cli ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      nazo_oauth_net:
+
+volumes:
+  valkey_data:
