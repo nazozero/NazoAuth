@@ -1,11 +1,11 @@
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 use serde_json::Value;
 #[derive(Clone, Debug)]
 pub struct TokenStateStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl TokenStateStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }

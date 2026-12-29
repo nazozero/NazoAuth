@@ -123,6 +123,10 @@ async fn concurrent_stagers_cannot_overwrite_the_winners_secret_or_attempt() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    stage_race(store).await;
+}
+
+async fn stage_race(store: Arc<dyn DeliveryStorePort>) {
     let user = UserId::new(Uuid::now_v7()).unwrap();
     let token = Uuid::now_v7().to_string();
     let gate = Arc::new(Barrier::new(33));
@@ -162,6 +166,10 @@ async fn exact_publish_cannot_recreate_missing_or_replace_another_attempt() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    exact_publish(store).await;
+}
+
+async fn exact_publish(store: Arc<dyn DeliveryStorePort>) {
     let user = UserId::new(Uuid::now_v7()).unwrap();
     let token = Uuid::now_v7().to_string();
     let old = stage(store.as_ref(), user, &token, candidate(user, "old", 30)).await;
@@ -199,6 +207,10 @@ async fn recovery_consume_before_original_publisher_resumes_cannot_disclose_twic
     let Some((store, _)) = setup().await else {
         return;
     };
+    recovery_race(store).await;
+}
+
+async fn recovery_race(store: Arc<dyn DeliveryStorePort>) {
     let user = UserId::new(Uuid::now_v7()).unwrap();
     let token = Uuid::now_v7().to_string();
     let original = stage(
@@ -303,6 +315,10 @@ async fn committed_snapshot_rejects_republication_and_has_one_exact_consumer() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    consume_race(store).await;
+}
+
+async fn consume_race(store: Arc<dyn DeliveryStorePort>) {
     let user = UserId::new(Uuid::now_v7()).unwrap();
     let token = Uuid::now_v7().to_string();
     let record = committed(store.as_ref(), user, &token).await;
@@ -325,4 +341,17 @@ async fn committed_snapshot_rejects_republication_and_has_one_exact_consumer() {
         1
     );
     assert!(store.load(user, &token).await.unwrap().is_none());
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_delivery_contract() {
+    let (_dir, conn) = support::embedded().await;
+    stage_race(Arc::new(DeliveryStore::new(&conn))).await;
+    exact_publish(Arc::new(DeliveryStore::new(&conn))).await;
+    recovery_race(Arc::new(DeliveryStore::new(&conn))).await;
+    consume_race(Arc::new(DeliveryStore::new(&conn))).await;
 }

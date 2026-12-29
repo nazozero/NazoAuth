@@ -12,7 +12,7 @@ pub enum TenantDirectoryRefreshOutcome {
 struct TenantDirectoryRefreshState {
     // The last authoritative payload is reused to repair a missing cache
     // when the database revision has not changed.
-    last_database_snapshot: Option<Arc<TenantDirectorySnapshot>>,
+    last_database_snapshot: Option<TenantDirectorySnapshot>,
     // A cache revision proven ahead of the authoritative store is ignored until the DB
     // catches up, rather than being re-applied every one-second cache tick.
     rejected_cache_revision: Option<u64>,
@@ -53,10 +53,9 @@ impl TenantRuntimeRefresher {
             "tenant runtime directory is not initialized"
         );
         let mut state = self.state.lock().await;
-        let snapshot = Arc::new(snapshot);
         let outcome = self.apply_snapshot(&snapshot).await?;
-        state.last_database_snapshot = Some(snapshot.clone());
-        if let Err(error) = self.cache.publish_authoritative(&snapshot).await {
+        let snapshot = state.last_database_snapshot.insert(snapshot);
+        if let Err(error) = self.cache.publish_authoritative(snapshot).await {
             tracing::warn!(%error, "tenant directory initial cache publish failed; retaining authoritative local snapshot");
         }
         Ok(outcome)
@@ -104,14 +103,7 @@ impl TenantRuntimeRefresher {
     /// Stop scheduling refreshes and drain requests before calling this method.
     pub async fn shutdown(&self) {
         let previous = self.close();
-        let completions = previous
-            .by_host
-            .values()
-            .map(|runtime| runtime.stop())
-            .collect::<Vec<_>>();
-        for completion in completions {
-            completion.await;
-        }
+        retire(previous.by_host.values()).await;
         // A builder already in flight can finish, but publication is closed and
         // its candidate tasks are stopped before releasing the state lock.
         let _state = self.state.lock().await;
@@ -123,17 +115,16 @@ impl TenantRuntimeRefresher {
         repair_cache: bool,
     ) -> anyhow::Result<TenantDirectoryRefreshOutcome> {
         let local_revision = self.registry.revision();
-        let last_database_snapshot = state.last_database_snapshot.clone();
         let revision =
             self.directory.current_revision().await.map_err(|error| {
                 anyhow::anyhow!("tenant directory revision read failed: {error}")
             })?;
-        if let Some(snapshot) = last_database_snapshot
+        if let Some(snapshot) = &state.last_database_snapshot
             && revision == snapshot.revision
             && revision == local_revision
         {
             // Only a database-confirmed payload may repair the cache.
-            if repair_cache && let Err(error) = self.cache.publish_authoritative(&snapshot).await {
+            if repair_cache && let Err(error) = self.cache.publish_authoritative(snapshot).await {
                 tracing::warn!(%error, "tenant directory cache repair failed; retaining authoritative local snapshot");
             }
             return Ok(TenantDirectoryRefreshOutcome::Unchanged);
@@ -153,9 +144,8 @@ impl TenantRuntimeRefresher {
         // between the compact precheck and that read may advance its revision.
         let authoritative_revision = snapshot.revision;
         let cache_was_ahead = local_revision > authoritative_revision;
-        let snapshot = Arc::new(snapshot);
         let outcome = self.apply_snapshot(&snapshot).await?;
-        state.last_database_snapshot = Some(snapshot.clone());
+        let snapshot = state.last_database_snapshot.insert(snapshot);
         if cache_was_ahead {
             state.rejected_cache_revision = Some(local_revision);
         } else if state
@@ -165,7 +155,7 @@ impl TenantRuntimeRefresher {
             state.rejected_cache_revision = None;
         }
         if (repair_cache || matches!(outcome, TenantDirectoryRefreshOutcome::Applied { .. }))
-            && let Err(error) = self.cache.publish_authoritative(&snapshot).await
+            && let Err(error) = self.cache.publish_authoritative(snapshot).await
         {
             tracing::warn!(%error, "tenant directory cache update failed after local publish");
         }
@@ -179,47 +169,39 @@ impl TenantRuntimeRefresher {
         let current = self.registry.load();
         validate_snapshot(snapshot)?;
 
-        let existing = current
-            .by_host
-            .values()
-            .map(|runtime| (runtime.binding.tenant.tenant_id, runtime.clone()))
-            .collect::<HashMap<_, _>>();
-        // A confirmed directory removal or routing-identity change takes effect
-        // before any fallible replacement work. A runtime-only revision may keep
-        // its last-good graph, but cannot keep a withdrawn host/tenant binding.
-        let retained = snapshot
-            .tenants
-            .iter()
-            .filter_map(|binding| {
-                let runtime = existing.get(&binding.tenant.tenant_id)?;
-                (runtime.binding.tenant == binding.tenant
-                    && runtime.binding.issuer == binding.issuer
-                    && runtime.binding.external_host == binding.external_host)
-                    .then(|| (binding.external_host.clone(), runtime.clone()))
-            })
-            .collect::<HashMap<_, _>>();
-        if retained.len() != current.by_host.len() {
-            // Do not advance the applied revision until every candidate is
-            // ready: the same authoritative revision must remain retryable.
-            self.publish_candidate(current.revision, retained, Vec::new())
+        // A confirmed removal or routing change takes effect before fallible
+        // replacement work. Keep a last-good graph only for the same identity.
+        let mut by_host = HashMap::with_capacity(snapshot.tenants.len());
+        for binding in &snapshot.tenants {
+            if let Some(runtime) = current.by_host.get(&binding.external_host)
+                && runtime.binding.tenant == binding.tenant
+                && runtime.binding.issuer == binding.issuer
+            {
+                by_host.insert(binding.external_host.clone(), runtime.clone());
+            }
+        }
+        if by_host.len() != current.by_host.len() {
+            // Only a withdrawal needs an intermediate index. Preserve the old
+            // revision until every replacement is ready so failures can retry.
+            self.publish_candidate(current.revision, by_host.clone(), Vec::new())
                 .await?;
         }
-        let mut by_host = HashMap::with_capacity(snapshot.tenants.len());
+
         let mut newly_built = Vec::new();
         for binding in &snapshot.tenants {
-            let runtime = match existing.get(&binding.tenant.tenant_id) {
-                Some(runtime) if runtime.binding == *binding => runtime.clone(),
-                _ => {
-                    let runtime = self.builder.build(binding).await?;
-                    anyhow::ensure!(
-                        runtime.binding == *binding,
-                        "tenant builder returned a different directory binding"
-                    );
-                    newly_built.push(runtime.clone());
-                    runtime
-                }
-            };
-            by_host.insert(binding.external_host.clone(), runtime);
+            if by_host
+                .get(&binding.external_host)
+                .is_some_and(|runtime| runtime.binding == *binding)
+            {
+                continue;
+            }
+            let runtime = self.builder.build(binding).await?;
+            anyhow::ensure!(
+                runtime.binding == *binding,
+                "tenant builder returned a different directory binding"
+            );
+            by_host.insert(binding.external_host.clone(), runtime.clone());
+            newly_built.push(runtime);
         }
 
         self.publish_candidate(snapshot.revision, by_host, newly_built)
@@ -236,13 +218,7 @@ impl TenantRuntimeRefresher {
         // fails, retire the already-started candidates and retain last-good.
         for (started, runtime) in newly_built.iter().enumerate() {
             if let Err(error) = runtime.lifecycle.start() {
-                let completions = newly_built[..=started]
-                    .iter()
-                    .map(|runtime| runtime.stop())
-                    .collect::<Vec<_>>();
-                for completion in completions {
-                    completion.await;
-                }
+                retire(&newly_built[..=started]).await;
                 return Err(error);
             }
         }
@@ -251,31 +227,29 @@ impl TenantRuntimeRefresher {
         let previous = match self.registry.replace(next.clone()) {
             Ok(previous) => previous,
             Err(error) => {
-                let completions = newly_built
-                    .iter()
-                    .map(|runtime| runtime.stop())
-                    .collect::<Vec<_>>();
-                for completion in completions {
-                    completion.await;
-                }
+                retire(&newly_built).await;
                 return Err(error);
             }
         };
-        let completions = previous
-            .by_host
-            .values()
-            .filter(|runtime| {
-                !next
-                    .by_host
-                    .get(&runtime.binding.external_host)
-                    .is_some_and(|next_runtime| Arc::ptr_eq(runtime, next_runtime))
-            })
-            .map(|runtime| runtime.stop())
-            .collect::<Vec<_>>();
-        for completion in completions {
-            completion.await;
-        }
+        retire(previous.by_host.values().filter(|runtime| {
+            !next
+                .by_host
+                .get(&runtime.binding.external_host)
+                .is_some_and(|next_runtime| Arc::ptr_eq(runtime, next_runtime))
+        }))
+        .await;
         Ok(TenantDirectoryRefreshOutcome::Applied { revision })
+    }
+}
+
+// Signal the whole group before the first await, including on rollback.
+async fn retire<'a>(runtimes: impl IntoIterator<Item = &'a Arc<TenantRuntime>>) {
+    let completions = runtimes
+        .into_iter()
+        .map(|runtime| runtime.stop())
+        .collect::<Vec<_>>();
+    for completion in completions {
+        completion.await;
     }
 }
 

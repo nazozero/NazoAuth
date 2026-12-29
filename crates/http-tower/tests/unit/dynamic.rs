@@ -4,7 +4,10 @@ use http_body_util::Full;
 use std::{
     convert::Infallible,
     future::{Ready, ready},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Clone)]

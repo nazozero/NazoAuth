@@ -238,10 +238,10 @@ a hot isolate from accepting new work using an obsolete module snapshot.
 The repository pins Rust 1.100.0. Worker bindings and `worker-build` use 0.9.0.
 The npm lockfile pins Wrangler, Miniflare and workerd.
 
-Worker 0.9.0 unconditionally depends on `chrono`, which has the informational
+Worker 0.9.0, like 0.10.0, unconditionally depends on `chrono`, which has the informational
 [RUSTSEC-2026-0543 maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
 and no patched release. The dependency policy permits only `worker@0.9.0` to
-introduce that advisory until **2026-12-19**. Replacing the SDK's date dependency
+introduce that advisory until **2027-01-28**. Replacing the SDK's date dependency
 removes this exception; other introducers or an expired deadline fail the gate.
 
 ```sh

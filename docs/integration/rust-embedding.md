@@ -1,9 +1,9 @@
 # Rust embedding and framework adapters
 
 `nazoauth` is the framework-neutral product library. `nazo-server` owns native
-configuration loading, PostgreSQL/Valkey connections, listeners, TLS, file and
-network adapters. `nazo-runtime-tokio` supplies the shared task lifecycle used by
-both native and embedded Tokio hosts. The distributed executable is named
+configuration loading, PostgreSQL, embedded Nazo-State or standalone RESP,
+listeners, TLS, file and network adapters. `nazo-runtime-tokio` supplies the
+shared task lifecycle used by both native and embedded Tokio hosts. The distributed executable is named
 `nazoauth`. `nazo-http-actix`, `nazo-http-tower` and `nazo-http-worker` translate
 their hosts' transport values into the same public library contract.
 
@@ -197,7 +197,8 @@ lifecycle entrypoint. Hosts supply SCIM long polling through `EventPollerPort`;
 the Worker implementation waits with the platform's asynchronous delay.
 
 For a native composition example, see
-[`application_capabilities` and startup assembly](../../crates/server/src/bootstrap/startup/services.rs).
+[`application_capabilities`](../../crates/server/src/bootstrap/startup/services/capabilities.rs)
+and [startup assembly](../../crates/server/src/bootstrap/startup/services.rs).
 
 ## Run the shared lifecycle
 
@@ -224,9 +225,10 @@ CIBA, module reconciliation and key refresh are owned per tenant. Prepare
 outbound clients and other fallible environment resources before starting it.
 `run` waits for lifecycle shutdown on every listener completion, including errors.
 Keep the runtime owner until the listener stops and requests finish. `shutdown`
-withdraws dynamic tenants and waits for cooperative signing-key writes. Dropping
-the owner signals all tasks and withdraws a dynamic directory; a fixed tenant's
-host controls request admission. The independent controller retains host
+withdraws the current directory and waits for in-progress refreshes and
+signing-key writes, including those of replaced tenants. Dropping the owner
+signals all tasks and withdraws a dynamic directory.
+A fixed tenant's host controls request admission. The independent controller retains host
 recovery and process-management responsibilities.
 
 ## Dynamic tenants and hot updates

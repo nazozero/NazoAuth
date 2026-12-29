@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Directory;
 impl nazo_persistence::TenantDirectoryStore for Directory {
     fn current_revision(&self) -> BoxFuture<'_, Result<u64, RepositoryError>> {
-        Box::pin(async { Ok(1) })
+        Box::pin(async { Ok(2) })
     }
     fn load_active(&self) -> BoxFuture<'_, Result<TenantDirectorySnapshot, RepositoryError>> {
-        Box::pin(async { Ok(snapshot()) })
+        Box::pin(async { Ok(snapshot(2)) })
     }
     fn find_active_binding(
         &self,
@@ -38,17 +38,17 @@ impl TenantDirectoryCachePort for Cache {
 
 struct Lifecycle {
     stops: AtomicUsize,
-    hold_completion: bool,
+    release_first_stop: Option<tokio::sync::Notify>,
 }
 impl TenantLifecycle for Lifecycle {
     fn start(&self) -> anyhow::Result<()> {
         Ok(())
     }
     fn stop(&self) -> BoxFuture<'_, ()> {
-        self.stops.fetch_add(1, Ordering::SeqCst);
+        let first = self.stops.fetch_add(1, Ordering::SeqCst) == 0;
         Box::pin(async move {
-            if self.hold_completion {
-                std::future::pending::<()>().await;
+            if first && let Some(release) = &self.release_first_stop {
+                release.notified().await;
             }
         })
     }
@@ -62,14 +62,14 @@ impl TenantRuntimeBuildPort for Builder {
     }
 }
 
-fn snapshot() -> TenantDirectorySnapshot {
+fn snapshot(revision: u64) -> TenantDirectorySnapshot {
     TenantDirectorySnapshot {
-        revision: 1,
+        revision,
         tenants: vec![TenantDirectoryBinding {
             tenant: TenantContext::default_system(),
             issuer: "https://tenant.example".to_owned(),
             external_host: "tenant.example".to_owned(),
-            runtime_revision: 1,
+            runtime_revision: revision,
         }],
     }
 }
@@ -101,7 +101,7 @@ impl Fixture {
         let registry = TenantRuntimeRegistry::empty();
         let lifecycle = Arc::new(Lifecycle {
             stops: AtomicUsize::new(0),
-            hold_completion,
+            release_first_stop: hold_completion.then(tokio::sync::Notify::new),
         });
         let refresher = Arc::new(TenantRuntimeRefresher::new(
             registry.clone(),
@@ -109,13 +109,9 @@ impl Fixture {
             Arc::new(Cache),
             Arc::new(Builder(lifecycle.clone())),
         ));
-        refresher.install_initial(snapshot()).await.unwrap();
+        refresher.install_initial(snapshot(1)).await.unwrap();
         let live = Arc::new(AtomicUsize::new(0));
-        let directory = if directory {
-            Some(owned_loop(live.clone()).await)
-        } else {
-            None
-        };
+        let directory = directory.then(|| DirectoryTask::spawn(refresher.clone()));
         let workers = vec![
             owned_loop(live.clone()).await,
             owned_loop(live.clone()).await,
@@ -204,4 +200,34 @@ async fn serving_error_completes_shutdown_before_returning_the_same_error() {
     assert!(registry.load().by_host.is_empty());
     assert_eq!(lifecycle.stops.load(Ordering::SeqCst), 1);
     assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_the_replaced_tenant_while_directory_refresh_is_retiring_it() {
+    use std::time::Duration;
+    let Fixture {
+        runtime,
+        registry,
+        lifecycle,
+        ..
+    } = Fixture::new(true, true).await;
+    // The first cache tick publishes revision 2. Its predecessor still owns
+    // an incomplete signing-key write and is absent from the live registry.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(registry.revision(), 2);
+    assert_eq!(lifecycle.stops.load(Ordering::SeqCst), 1);
+    let mut shutdown = Box::pin(runtime.shutdown());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut shutdown)
+            .await
+            .is_err()
+    );
+    assert!(registry.load().by_host.is_empty());
+    assert_eq!(lifecycle.stops.load(Ordering::SeqCst), 2);
+    lifecycle.release_first_stop.as_ref().unwrap().notify_one();
+    tokio::time::timeout(Duration::from_secs(1), shutdown)
+        .await
+        .unwrap();
+    assert!(registry.load().by_host.is_empty());
+    assert_eq!(lifecycle.stops.load(Ordering::SeqCst), 2);
 }

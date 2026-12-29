@@ -56,7 +56,9 @@ set can be scanned from one place.
 | [../SECURITY.md](../SECURITY.md) | Vulnerability reporting and supported security policy. |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release and notable-change history. |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Contribution, licensing, and documentation maintenance rules. |
-| [../COMMERCIAL-LICENSE.md](../COMMERCIAL-LICENSE.md) | Commercial licensing terms and contact. |
+| [../LICENSE](../LICENSE) | Apache License 2.0. |
+| [../NOTICE](../NOTICE) | Project copyright and attribution notices. |
+| [../TRADEMARK.md](../TRADEMARK.md) | Project name and logo usage. |
 
 ### Operations
 
@@ -73,12 +75,12 @@ set can be scanned from one place.
 | [operations/deployment.zh-CN.md](operations/deployment.zh-CN.md) | Chinese deployment guide. |
 | [operations/one-click-update.md](operations/one-click-update.md) | Signed one-click Podman, Docker, and host installation and updates. |
 | [operations/one-click-update.zh-CN.md](operations/one-click-update.zh-CN.md) | Chinese signed one-click installation and update guide. |
-| [operations/ha-operations.md](operations/ha-operations.md) | PostgreSQL and Valkey availability, recovery, and state-epoch guidance. |
+| [operations/ha-operations.md](operations/ha-operations.md) | PostgreSQL and transient state availability, recovery, and state-epoch guidance. |
 | [operations/mdoc-shared-state.md](operations/mdoc-shared-state.md) | Managed OpenID4VC authority-state import, rotation, revocation, and issuer certificate verification. |
 | [operations/avatar-direct-upload.md](operations/avatar-direct-upload.md) | Avatar direct-upload storage and migration boundary. |
 | [operations/release-security.md](operations/release-security.md) | Release security checks, provenance, and supply-chain controls. |
 | [operations/release-security.zh-CN.md](operations/release-security.zh-CN.md) | Chinese release security guide. |
-| [operations/platform-support.md](operations/platform-support.md) | Native binary targets, OCI architectures, dependency boundaries, and binary-only Release assets. |
+| [operations/platform-support.md](operations/platform-support.md) | Native binary targets, OCI architectures, dependency boundaries, and Release assets. |
 | [operations/platform-support.zh-CN.md](operations/platform-support.zh-CN.md) | Chinese platform support guide. |
 | [operations/release-boundary.md](operations/release-boundary.md) | Production artifact and conformance-tool separation boundary. |
 | [operations/release-boundary.zh-CN.md](operations/release-boundary.zh-CN.md) | Chinese production artifact and conformance-tool separation boundary. |

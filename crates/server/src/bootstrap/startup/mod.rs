@@ -3,7 +3,7 @@ use super::*;
 mod background;
 mod configuration;
 pub(super) mod services;
-pub(crate) mod tenant_runtime;
+mod tenant_runtime;
 
 /// Public bootstrap contract retained for the binary entry point.  The
 /// configuration phase owns process-wide resources before service assembly;

@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use nazoauth::{ConnectionFacts, NazoAuth};
+use nazoauth::{ConnectionFacts, NazoAuth, runtime::TenantRuntimeRegistry};
 use pin_project_lite::pin_project;
 use tower_service::Service;
 
@@ -13,9 +13,9 @@ use crate::{MountContext, Mounted, Registration};
 
 /// A host's native connection factory with NazoAuth mounted on each service.
 #[derive(Clone)]
-pub struct MountedMakeService<M, F> {
+pub struct MountedMakeService<M, F, A = Arc<NazoAuth>> {
     existing: M,
-    registration: Registration,
+    registration: Registration<A>,
     connection_facts: F,
 }
 
@@ -34,19 +34,40 @@ pub fn mount_make_service<M, F>(
 ) -> anyhow::Result<MountedMakeService<M, F>> {
     Ok(MountedMakeService {
         existing,
-        registration: Registration::new(application, occupied_paths)?,
+        registration: Registration::fixed(application, occupied_paths)?,
         connection_facts,
     })
 }
 
-impl<M, F, T> Service<T> for MountedMakeService<M, F>
+/// A host connection factory whose services select the current tenant directory.
+pub type DynamicMountedMakeService<M, F> = MountedMakeService<M, F, TenantRuntimeRegistry>;
+
+/// Connection future for a live tenant directory.
+pub type DynamicMakeServiceFuture<F> = MakeServiceFuture<F, TenantRuntimeRegistry>;
+
+/// Mount a live directory around a connection factory. Trusted per-request
+/// connection facts retain precedence over the once-per-connection projection.
+pub fn mount_make_service_dynamic<M, F>(
+    existing: M,
+    registry: TenantRuntimeRegistry,
+    occupied_paths: &[&str],
+    connection_facts: F,
+) -> anyhow::Result<DynamicMountedMakeService<M, F>> {
+    Ok(MountedMakeService {
+        existing,
+        registration: Registration::dynamic(registry, occupied_paths)?,
+        connection_facts,
+    })
+}
+
+impl<M, F, T, A: Clone> Service<T> for MountedMakeService<M, F, A>
 where
     M: Service<T>,
     F: FnMut(&T) -> ConnectionFacts,
 {
-    type Response = Mounted<M::Response>;
+    type Response = Mounted<M::Response, A>;
     type Error = M::Error;
-    type Future = MakeServiceFuture<M::Future>;
+    type Future = MakeServiceFuture<M::Future, A>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.existing.poll_ready(cx)
@@ -66,18 +87,18 @@ where
 
 pin_project! {
     /// The host's connection future followed by mounting its completed service.
-    pub struct MakeServiceFuture<F> {
+    pub struct MakeServiceFuture<F, A = Arc<NazoAuth>> {
         #[pin]
         future: F,
-        context: Option<MountContext>,
+        context: Option<MountContext<A>>,
     }
 }
 
-impl<F, S, E> Future for MakeServiceFuture<F>
+impl<F, S, E, A> Future for MakeServiceFuture<F, A>
 where
     F: Future<Output = Result<S, E>>,
 {
-    type Output = Result<Mounted<S>, E>;
+    type Output = Result<Mounted<S, A>, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();

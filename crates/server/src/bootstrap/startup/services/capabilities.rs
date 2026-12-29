@@ -1,9 +1,9 @@
-// Benchmark-only native capability wiring, copied from bootstrap/startup/services.rs.
-// main.rs checks this complete function against that authoritative production source
-// before executing any request. No protocol or trust implementation is duplicated.
-use crate::settings::Settings;
 use std::sync::Arc;
 
+use crate::settings::Settings;
+
+/// Construct actual native I/O capabilities. The neutral facade alone owns
+/// application service assembly; tests can replace semantic ports here.
 pub(crate) fn application_capabilities(
     settings: &Settings,
     persistence: &nazo_oauth_server::ports::persistence::ServerPersistenceBindings,
@@ -18,8 +18,8 @@ pub(crate) fn application_capabilities(
         keys: keyset.clone(),
         audit: Arc::new(crate::adapters::audit::TenantSecurityAudit::new(tenant)),
         passwords: PasswordServices {
-            verifier: Arc::new(super::super::LoginPasswordVerifier),
-            hasher: Arc::new(super::super::RegistrationSecretHasher),
+            verifier: Arc::new(crate::bootstrap::LoginPasswordVerifier),
+            hasher: Arc::new(crate::bootstrap::RegistrationSecretHasher),
             mfa: Arc::new(crate::adapters::security::ServerMfaSecretHasher),
             dummy_hash: crate::adapters::security::dummy_password_hash()?,
         },
@@ -48,4 +48,3 @@ pub(crate) fn application_capabilities(
         certificate_verifier: None,
     })
 }
-

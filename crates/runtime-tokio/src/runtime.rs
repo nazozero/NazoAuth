@@ -4,7 +4,7 @@ use nazo_identity::TenantDirectorySnapshot;
 use nazo_oauth_server::workers::backchannel_logout::BackchannelLogoutWorker;
 use nazo_persistence::SecurityStateMaintenancePort;
 use nazoauth::runtime::{TenantLifecycle, TenantRuntimeRefresher};
-use tokio::task::JoinHandle;
+use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{TenantTasks, backchannel_logout, directory, security_state};
 
@@ -27,7 +27,7 @@ enum Tenants {
 /// those writes. The host owns admission and draining for a fixed tenant.
 pub struct Runtime {
     tenants: Tenants,
-    directory: Option<OwnedTask>,
+    directory: Option<DirectoryTask>,
     workers: Vec<OwnedTask>,
 }
 
@@ -36,6 +36,22 @@ struct OwnedTask(JoinHandle<()>, &'static str);
 impl Drop for OwnedTask {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+struct DirectoryTask {
+    stop: oneshot::Sender<()>,
+    task: OwnedTask,
+}
+
+impl DirectoryTask {
+    fn spawn(refresher: Arc<TenantRuntimeRefresher>) -> Self {
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(directory::run(refresher, shutdown));
+        Self {
+            stop,
+            task: OwnedTask(task, "tenant directory"),
+        }
     }
 }
 
@@ -65,7 +81,7 @@ impl Runtime {
             workers: Vec::new(),
         };
         refresher.install_initial(initial).await?;
-        runtime.directory = Some(OwnedTask(directory::spawn(refresher), "tenant directory"));
+        runtime.directory = Some(DirectoryTask::spawn(refresher));
         runtime.start_process_workers(workers);
         Ok(runtime)
     }
@@ -93,13 +109,18 @@ impl Runtime {
     }
 
     pub async fn shutdown(mut self) {
-        if let Some(mut directory) = self.directory.take() {
-            directory.0.abort();
-            join_task(&mut directory.0, directory.1).await;
-        }
+        // Stop scheduling and withdraw the current routes immediately. The
+        // active refresh can still own the joins for tenants it just replaced.
+        let directory = self.directory.take().map(|DirectoryTask { stop, task }| {
+            let _ = stop.send(());
+            task
+        });
         match &self.tenants {
             Tenants::Fixed(tenant) => tenant.stop().await,
             Tenants::Directory(refresher) => refresher.shutdown().await,
+        }
+        if let Some(mut task) = directory {
+            join_task(&mut task.0, task.1).await;
         }
         // Signal every remaining loop before joining any one of them so a
         // cancelled shutdown never leaves another process worker running.
@@ -114,9 +135,6 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if let Some(directory) = &self.directory {
-            directory.0.abort();
-        }
         match &self.tenants {
             Tenants::Fixed(tenant) => drop(tenant.stop()),
             Tenants::Directory(refresher) => {

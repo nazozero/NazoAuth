@@ -26,45 +26,68 @@ mod dynamic;
 mod make_service;
 mod transport;
 
-pub use dynamic::{
-    DynamicMakeServiceFuture, DynamicMounted, DynamicMountedMakeService, mount_dynamic,
-    mount_make_service_dynamic,
+pub use dynamic::{DynamicMounted, mount_dynamic};
+pub use make_service::{
+    DynamicMakeServiceFuture, DynamicMountedMakeService, MakeServiceFuture, MountedMakeService,
+    mount_make_service, mount_make_service_dynamic,
 };
-pub use make_service::{MakeServiceFuture, MountedMakeService, mount_make_service};
 
-/// An existing host service with a prepared NazoAuth namespace.
+/// Existing host service with a fixed application or live tenant directory.
 #[derive(Clone)]
-pub struct Mounted<S> {
+pub struct Mounted<S, A = Arc<NazoAuth>> {
     existing: S,
-    context: Arc<MountContext>,
+    context: Arc<MountContext<A>>,
 }
 
 #[derive(Clone)]
-struct Registration {
-    application: Arc<NazoAuth>,
-    existing_root_paths: Arc<[String]>,
+struct Registration<A> {
+    target: A,
+    occupied_paths: Arc<[String]>,
 }
 
-struct MountContext {
-    registration: Registration,
+struct MountContext<A> {
+    registration: Registration<A>,
     connection_facts: Option<ConnectionFacts>,
 }
 
-impl Registration {
-    fn new(application: Arc<NazoAuth>, occupied_paths: &[&str]) -> anyhow::Result<Self> {
-        application.mount().check_conflicts(occupied_paths)?;
-        let existing_root_paths = if application.mount().path() == "/" {
-            occupied_paths
+impl<A> Registration<A> {
+    fn new(target: A, occupied_paths: &[&str]) -> Self {
+        Self {
+            target,
+            occupied_paths: occupied_paths
                 .iter()
                 .map(|path| path.trim_end_matches('/').to_owned())
-                .collect()
-        } else {
-            Arc::from([])
-        };
-        Ok(Self {
-            application,
-            existing_root_paths,
+                .collect(),
+        }
+    }
+
+    fn occupies(&self, path: &str) -> bool {
+        self.occupied_paths.iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
         })
+    }
+
+    fn mount<S>(self, existing: S) -> Mounted<S, A> {
+        Mounted {
+            existing,
+            context: Arc::new(MountContext {
+                registration: self,
+                connection_facts: None,
+            }),
+        }
+    }
+}
+
+impl Registration<Arc<NazoAuth>> {
+    fn fixed(application: Arc<NazoAuth>, occupied_paths: &[&str]) -> anyhow::Result<Self> {
+        application.mount().check_conflicts(occupied_paths)?;
+        let paths = if application.mount().path() == "/" {
+            occupied_paths
+        } else {
+            &[]
+        };
+        Ok(Self::new(application, paths))
     }
 }
 
@@ -84,13 +107,7 @@ pub fn mount<S>(
     application: Arc<NazoAuth>,
     occupied_paths: &[&str],
 ) -> anyhow::Result<Mounted<S>> {
-    Ok(Mounted {
-        existing,
-        context: Arc::new(MountContext {
-            registration: Registration::new(application, occupied_paths)?,
-            connection_facts: None,
-        }),
-    })
+    Ok(Registration::fixed(application, occupied_paths)?.mount(existing))
 }
 
 impl<S, B, R> Service<Request<B>> for Mounted<S>
@@ -113,11 +130,7 @@ where
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
         let registration = &self.context.registration;
         let path = request.uri().path();
-        let is_existing = registration.existing_root_paths.iter().any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-        });
-        if is_existing || !registration.application.mount().owns_path(path) {
+        if registration.occupies(path) || !registration.target.mount().owns_path(path) {
             return Either::Left(self.existing.call(request));
         }
         let admission = if request.version() >= http::Version::HTTP_2 {
@@ -131,11 +144,11 @@ where
             let response = transport::rejection(status, path);
             return Either::Right(Box::pin(async move { Ok(response.map(R::from)) }));
         }
-        let route = registration.application.route_for_path(path);
-        let body_mode = route.map_or(BodyMode::None, |route| route.body(request.method()));
-        if route.is_some_and(nazoauth::integration::Route::needs_connection_facts) {
-            connection_facts(&mut request, self.context.connection_facts.as_ref());
-        }
+        let body_mode = prepare(
+            &registration.target,
+            &mut request,
+            self.context.connection_facts.as_ref(),
+        );
         let context = self.context.clone();
         // Keep the larger authentication future off every host request's frame.
         // Retain the mount context without touching the shared application's
@@ -143,12 +156,24 @@ where
         Either::Right(Box::pin(async move {
             Ok(context
                 .registration
-                .application
+                .target
                 .handle_stream(transport::forward_request(request, body_mode))
                 .await
                 .map(R::from))
         }))
     }
+}
+
+fn prepare<B>(
+    application: &NazoAuth,
+    request: &mut Request<B>,
+    facts: Option<&ConnectionFacts>,
+) -> BodyMode {
+    let route = application.route_for_path(request.uri().path());
+    if route.is_some_and(nazoauth::integration::Route::needs_connection_facts) {
+        connection_facts(request, facts);
+    }
+    route.map_or(BodyMode::None, |route| route.body(request.method()))
 }
 
 fn connection_facts<B>(request: &mut Request<B>, facts: Option<&ConnectionFacts>) {
