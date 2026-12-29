@@ -1,3 +1,4 @@
+use crate::connection::Transport;
 use jiff::Timestamp;
 use nazo_auth::{
     AuthorizationCodeBeginResult, AuthorizationCodeState, AuthorizationCodeTransitionResult,
@@ -5,7 +6,7 @@ use nazo_auth::{
     DecisionMaterialDiscardOutcome, PushedAuthorizationRequest,
 };
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 // Preserve the sequential cleanup contract inside one command. A consent
 // failure leaves PAR untouched; a PAR failure never restores deleted consent.
@@ -97,7 +98,7 @@ pub enum AuthorizationPreparationWrite {
 
 #[derive(Clone, Debug)]
 pub struct AuthorizationStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 // Lua owns the state transition, but must never decode the approved payload.
@@ -126,10 +127,14 @@ enum AuthorizationCodeWire {
 }
 
 #[derive(serde::Serialize)]
-struct CodeWireRef<'a>(#[serde(with = "AuthorizationCodeWire")] &'a AuthorizationCodeState);
+pub(crate) struct CodeWireRef<'a>(
+    #[serde(with = "AuthorizationCodeWire")] pub(crate) &'a AuthorizationCodeState,
+);
 
 #[derive(serde::Deserialize)]
-struct StoredCode(#[serde(with = "AuthorizationCodeWire")] AuthorizationCodeState);
+pub(crate) struct StoredCode(
+    #[serde(with = "AuthorizationCodeWire")] pub(crate) AuthorizationCodeState,
+);
 
 mod opaque_payload {
     use super::CodePayload;
@@ -149,7 +154,7 @@ mod opaque_payload {
 }
 
 impl AuthorizationStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -204,13 +209,25 @@ impl AuthorizationStore {
             state_keys.push(keys::par(request_uri));
             expected_versions.push(expected.to_owned());
         }
-        let reply = command::eval_string(
-            &self.connection,
-            DISCARD_DECISION_MATERIAL_SCRIPT,
-            state_keys,
-            expected_versions,
-        )
-        .await
+        let scoped = self.connection.state_keys(state_keys);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    DISCARD_DECISION_MATERIAL_SCRIPT,
+                    scoped,
+                    expected_versions,
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .discard(scoped, expected_versions)
+                    .await
+                    .map_err(DecisionMaterialDiscardError::ConsentOrUnknown);
+            }
+        }
         .map_err(DecisionMaterialDiscardError::ConsentOrUnknown)?;
         parse_decision_material_discard_reply(&reply)
     }
@@ -291,13 +308,22 @@ impl AuthorizationStore {
         code_hash: &str,
         consuming_at: Timestamp,
     ) -> Result<AuthorizationCodeBeginResult, Error> {
-        let reply = command::eval_string(
-            &self.connection,
-            BEGIN_AUTHORIZATION_CODE_CONSUMPTION_SCRIPT,
-            vec![keys::authorization_code_hash(code_hash)],
-            vec![format!("{:.3}", consuming_at)],
-        )
-        .await?;
+        let scoped = self
+            .connection
+            .state_key(keys::authorization_code_hash(code_hash));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    BEGIN_AUTHORIZATION_CODE_CONSUMPTION_SCRIPT,
+                    vec![scoped],
+                    vec![format!("{:.3}", consuming_at)],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.begin_code(scoped, consuming_at).await,
+        }?;
         parse_authorization_code_begin_reply(&reply)
     }
 
@@ -310,13 +336,22 @@ impl AuthorizationStore {
         let raw = serde_json::to_string(&CodeWireRef(replacement)).map_err(|error| {
             Error::protocol(format!("failed to serialize authorization code: {error}"))
         })?;
-        let reply = command::eval_string(
-            &self.connection,
-            MARK_AUTHORIZATION_CODE_SCRIPT,
-            vec![keys::authorization_code_hash(code_hash)],
-            vec![raw, ttl_seconds.to_string()],
-        )
-        .await?;
+        let scoped = self
+            .connection
+            .state_key(keys::authorization_code_hash(code_hash));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    MARK_AUTHORIZATION_CODE_SCRIPT,
+                    vec![scoped],
+                    vec![raw, ttl_seconds.to_string()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.mark_code(scoped, raw, ttl_seconds).await,
+        }?;
         match reply.as_str() {
             "ok" => Ok(AuthorizationCodeTransitionResult::Applied),
             "missing" => Ok(AuthorizationCodeTransitionResult::Missing),

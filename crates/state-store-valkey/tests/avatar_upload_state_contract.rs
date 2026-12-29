@@ -40,6 +40,10 @@ async fn avatar_upload_claims_are_leased_and_owner_fenced() {
     let Some(store) = setup().await else {
         return;
     };
+    claim_fencing(store).await;
+}
+
+async fn claim_fencing(store: AvatarUploadStateStore) {
     let user_id = user(2);
     let authorization = authorization(format!("upload-{}", Uuid::now_v7()), user_id);
     AvatarUploadStatePort::create(&store, &authorization, 60)
@@ -206,6 +210,10 @@ async fn avatar_upload_release_and_expired_lease_allow_a_new_owner() {
     let Some(store) = setup().await else {
         return;
     };
+    lease_replacement(store).await;
+}
+
+async fn lease_replacement(store: AvatarUploadStateStore) {
     let user_id = user(3);
     let authorization = authorization(format!("upload-{}", Uuid::now_v7()), user_id);
     AvatarUploadStatePort::create(&store, &authorization, 60)
@@ -262,4 +270,15 @@ async fn avatar_upload_release_and_expired_lease_allow_a_new_owner() {
         .expect("other user claim"),
         AvatarUploadClaim::Missing
     );
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_avatar_upload_state_contract() {
+    let (_dir, conn) = support::embedded().await;
+    claim_fencing(AvatarUploadStateStore::new(&conn)).await;
+    lease_replacement(AvatarUploadStateStore::new(&conn)).await;
 }

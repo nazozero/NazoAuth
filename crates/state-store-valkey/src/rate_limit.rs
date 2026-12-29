@@ -1,4 +1,5 @@
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::connection::Transport;
+use crate::{Error, RespConnection, command, keys};
 const INCREMENT_SCRIPT: &str = r#"
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
@@ -32,10 +33,10 @@ impl LoginFailureDimension {
 }
 #[derive(Clone, Debug)]
 pub struct RateLimitStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl RateLimitStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -95,13 +96,20 @@ impl RateLimitStore {
         command::delete(&self.connection, keys::mfa_failure(subject)).await
     }
     async fn increment_key(&self, key: String, window: u64) -> Result<u64, Error> {
-        command::eval_string(
-            &self.connection,
-            INCREMENT_SCRIPT,
-            vec![key],
-            vec![window.to_string()],
-        )
-        .await?
+        let scoped = self.connection.state_key(key);
+        match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    INCREMENT_SCRIPT,
+                    vec![scoped],
+                    vec![window.to_string()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.increment(scoped, window).await,
+        }?
         .parse()
         .map_err(|e| Error::protocol(format!("invalid rate counter: {e}")))
     }

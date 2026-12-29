@@ -9,8 +9,11 @@ publish = false
 
 [features]
 test-support = []
+embedded = ["dep:nazo-state", "dep:tokio"]
 
 [dependencies]
+nazo-state = { version = "0.2.0", default-features = false, features = ["fixed-clock"], optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
 blake3.workspace = true
 fred = { workspace = true, features = ["i-scripts"] }
 jiff.workspace = true
@@ -23,6 +26,7 @@ thiserror.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+tempfile = "3"
 futures-util.workspace = true
 nazo-valkey = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
