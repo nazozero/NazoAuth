@@ -27,6 +27,18 @@ async fn server_time(client: &fred::prelude::Client) -> i64 {
 }
 
 #[test]
+fn wrapped_clients_must_also_use_a_standalone_server() {
+    let config = fred::prelude::Config {
+        server: fred::types::config::ServerConfig::new_clustered(vec![("127.0.0.1", 6379)]),
+        ..Default::default()
+    };
+    let client = fred::prelude::Builder::from_config(config).build().unwrap();
+    let epoch = Uuid::now_v7();
+    assert!(ValkeyClient::from_existing_client(client.clone(), "test", epoch).is_err());
+    assert!(ValkeyConnection::from_existing_client(client, "test", epoch, tenant(1)).is_err());
+}
+
+#[test]
 fn tenant_is_part_of_every_physical_state_key() {
     let epoch = Uuid::from_u128(0x301);
     let business_key = "oauth:session:v2:same-session";

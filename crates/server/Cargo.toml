@@ -17,6 +17,10 @@ name = "mdoc_http_performance"
 path = "examples/mdoc_http_performance/main.rs"
 test = false
 
+[features]
+default = ["embedded-state"]
+embedded-state = ["nazo-valkey/embedded"]
+
 [dependencies]
 actix-files.workspace = true
 actix-tls = { workspace = true, features = ["accept", "rustls-0_23"] }

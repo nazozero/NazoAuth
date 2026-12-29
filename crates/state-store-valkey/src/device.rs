@@ -1,11 +1,11 @@
-use fred::prelude::LuaInterface;
+use crate::connection::Transport;
 use nazo_auth::DeviceAuthorizationState;
 use nazo_auth::{
     DeviceAtomicResult, DeviceCreateResult, DeviceStatePortError, DeviceStateReplacement,
     DeviceStateStorePort, DeviceStateVersion, StoredDeviceAuthorization,
 };
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const CREATE_DEVICE_SCRIPT: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 1 then return 'device_collision' end
@@ -52,18 +52,13 @@ redis.call('PEXPIREAT', KEYS[1], deadline)
 redis.call('DEL', KEYS[2])
 return 'applied'
 "#;
-const DELETE_USER_CODE_IF_MATCHES_SCRIPT: &str = r#"
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 'conflict' end
-redis.call('DEL', KEYS[1])
-return 'applied'
-"#;
 
 #[derive(Clone, Debug)]
 pub struct DeviceStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl DeviceStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -78,16 +73,27 @@ impl DeviceStore {
     ) -> Result<DeviceCreateResult, Error> {
         let raw = serialize_state(state)?;
         let device_hash = blake3::hash(device_code.as_bytes()).to_hex().to_string();
-        let reply = command::eval_string(
-            &self.connection,
-            CREATE_DEVICE_SCRIPT,
-            vec![
-                keys::device_code_hash(&device_hash),
-                keys::device_user_code(user_code),
-            ],
-            vec![raw, device_hash, ttl_seconds.to_string()],
-        )
-        .await?;
+        let scoped = self.connection.state_keys(vec![
+            keys::device_code_hash(&device_hash),
+            keys::device_user_code(user_code),
+        ]);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    CREATE_DEVICE_SCRIPT,
+                    scoped,
+                    vec![raw, device_hash, ttl_seconds.to_string()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .create_device(scoped, raw, device_hash, ttl_seconds)
+                    .await;
+            }
+        }?;
         match reply.as_str() {
             "applied" => Ok(DeviceCreateResult::Applied),
             "device_collision" => Ok(DeviceCreateResult::DeviceCodeCollision),
@@ -121,16 +127,16 @@ impl DeviceStore {
         &self,
         key: String,
     ) -> Result<Option<StoredDeviceAuthorization<DeviceStateVersion>>, Error> {
-        let snapshot: Option<(String, i64)> = self
-            .connection
-            .client
-            .eval(
-                SNAPSHOT_DEVICE_SCRIPT,
-                self.connection.state_keys(vec![key]),
-                Vec::<String>::new(),
-            )
-            .await
-            .map_err(Error::from_fred)?;
+        use fred::prelude::LuaInterface;
+        let key = self.connection.state_key(key);
+        let snapshot: Option<(String, i64)> = match &self.connection.client {
+            Transport::Remote(client) => client
+                .eval(SNAPSHOT_DEVICE_SCRIPT, vec![key], Vec::<String>::new())
+                .await
+                .map_err(Error::from_fred)?,
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => db.snapshot(&key)?,
+        };
         let Some((raw, deadline)) = snapshot else {
             return Ok(None);
         };
@@ -155,14 +161,34 @@ impl DeviceStore {
         user_code_mapping: Option<(&str, &str)>,
     ) -> Result<DeviceAtomicResult, Error> {
         let mut keys = vec![key];
-        let mut arguments = vec![expected.comparison_token().to_owned(), replacement];
-        if let Some((user_code, device_hash)) = user_code_mapping {
+        if let Some((user_code, _)) = user_code_mapping {
             keys.push(keys::device_user_code(user_code));
-            arguments.push(device_hash.to_owned());
         }
-        let reply =
-            command::eval_string(&self.connection, COMPARE_SET_DEVICE_SCRIPT, keys, arguments)
-                .await?;
+        let scoped = self.connection.state_keys(keys);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(client, COMPARE_SET_DEVICE_SCRIPT, scoped, {
+                    let mut arguments = vec![expected.comparison_token().to_owned(), replacement];
+                    if let Some((_, hash)) = user_code_mapping {
+                        arguments.push(hash.to_owned());
+                    }
+                    arguments
+                })
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .replace_device(
+                        scoped,
+                        expected.comparison_token().to_owned(),
+                        replacement,
+                        user_code_mapping.map(|(_, hash)| hash.to_owned()),
+                        false,
+                    )
+                    .await;
+            }
+        }?;
         parse_atomic_result(&reply)
     }
 
@@ -174,20 +200,37 @@ impl DeviceStore {
         replacement: &DeviceAuthorizationState,
     ) -> Result<DeviceAtomicResult, Error> {
         let replacement = serialize_state(replacement)?;
-        let reply = command::eval_string(
-            &self.connection,
-            COMPLETE_DEVICE_DECISION_SCRIPT,
-            vec![
-                keys::device_code_hash(device_hash),
-                keys::device_user_code(user_code),
-            ],
-            vec![
-                expected.comparison_token().to_owned(),
-                replacement,
-                device_hash.to_owned(),
-            ],
-        )
-        .await?;
+        let scoped = self.connection.state_keys(vec![
+            keys::device_code_hash(device_hash),
+            keys::device_user_code(user_code),
+        ]);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    COMPLETE_DEVICE_DECISION_SCRIPT,
+                    scoped,
+                    vec![
+                        expected.comparison_token().to_owned(),
+                        replacement,
+                        device_hash.to_owned(),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .replace_device(
+                        scoped,
+                        expected.comparison_token().to_owned(),
+                        replacement,
+                        Some(device_hash.to_owned()),
+                        true,
+                    )
+                    .await;
+            }
+        }?;
         parse_atomic_result(&reply)
     }
 }
@@ -326,15 +369,17 @@ impl DeviceStateStorePort for DeviceStore {
         device_hash: &'a str,
     ) -> nazo_auth::DeviceStateFuture<'a, DeviceAtomicResult> {
         Box::pin(async move {
-            command::eval_string(
+            match command::compare_delete(
                 &self.connection,
-                DELETE_USER_CODE_IF_MATCHES_SCRIPT,
-                vec![keys::device_user_code(user_code)],
-                vec![device_hash.to_owned()],
+                keys::device_user_code(user_code),
+                device_hash,
             )
             .await
-            .map_err(port_error)
-            .and_then(|reply| parse_atomic_result(&reply).map_err(port_error))
+            .map_err(port_error)?
+            {
+                command::CompareDelete::Deleted => Ok(DeviceAtomicResult::Applied),
+                command::CompareDelete::MissingOrChanged => Ok(DeviceAtomicResult::Conflict),
+            }
         })
     }
 }
