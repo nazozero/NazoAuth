@@ -30,11 +30,11 @@ const MAX_ADMIN_PROVISION_CREDENTIAL_FILE_BYTES: u64 = 16 * 1024;
 
 pub type LauncherFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
+pub type PersistenceSelector = fn(&str) -> anyhow::Result<&'static dyn PersistenceLauncher>;
+
 /// Database-specific lifecycle supplied by a statically linked launcher.
 /// Application commands only receive semantic capability bundles.
 pub trait PersistenceLauncher: Send + Sync {
-    fn default_database_url(&self) -> &'static str;
-
     fn server_bindings<'a>(
         &'a self,
         config: &'a ConfigSource,
@@ -86,7 +86,8 @@ pub trait AvatarObjectStoreLauncher: Send + Sync {
 
 pub async fn run(
     args: impl IntoIterator<Item = String>,
-    persistence: Arc<dyn PersistenceLauncher>,
+    default_database_url: &'static str,
+    persistence: PersistenceSelector,
     transient_state: Arc<dyn TransientStateLauncher>,
     avatar_object_store: Arc<dyn AvatarObjectStoreLauncher>,
 ) -> anyhow::Result<()> {
@@ -104,7 +105,8 @@ pub async fn run(
         }
         Command::Server => {
             run_server(
-                persistence.as_ref(),
+                default_database_url,
+                persistence,
                 transient_state.as_ref(),
                 avatar_object_store.as_ref(),
             )
@@ -112,10 +114,10 @@ pub async fn run(
         }
         Command::OperatorTask => {
             let config = ConfigSource::load_for_migrations()?;
-            let operator_persistence = persistence.operator_persistence(&config).await?;
+            let operator_persistence = open_operator(persistence, &config).await?;
             crate::operator_task::run(operator_persistence).await
         }
-        Command::AuditAnchorWorker => run_audit_anchor_worker(persistence.as_ref()).await,
+        Command::AuditAnchorWorker => run_audit_anchor_worker(persistence).await,
         Command::ReleaseIdentity => {
             println!(
                 "{}",
@@ -125,7 +127,7 @@ pub async fn run(
         }
         Command::Migrate => {
             let config = ConfigSource::load_for_migrations()?;
-            let operator_persistence = persistence.operator_persistence(&config).await?;
+            let operator_persistence = open_operator(persistence, &config).await?;
             crate::operator_task::migrate_and_initialize_tenant_directory(
                 operator_persistence.as_ref(),
             )
@@ -137,7 +139,7 @@ pub async fn run(
         Command::TenantBootstrap => {
             let config = ConfigSource::load_for_migrations()?;
             let initial_binding = Settings::initial_tenant_directory_binding(&config)?;
-            let operator_persistence = persistence.operator_persistence(&config).await?;
+            let operator_persistence = open_operator(persistence, &config).await?;
             operator_persistence
                 .initialize_tenant_directory(initial_binding)
                 .await?;
@@ -147,7 +149,7 @@ pub async fn run(
         }
         Command::MdocManage { tenant_id, action } => {
             let migration_config = ConfigSource::load_for_migrations()?;
-            let operator_persistence = persistence.operator_persistence(&migration_config).await?;
+            let operator_persistence = open_operator(persistence, &migration_config).await?;
             let config = ConfigSource::load()?;
             let binding = operator_persistence
                 .tenant_directory()
@@ -165,8 +167,17 @@ pub async fn run(
             .await?;
             Ok(())
         }
-        Command::AdminProvision => run_admin_provision(persistence.as_ref()).await,
+        Command::AdminProvision => run_admin_provision(persistence).await,
     }
+}
+
+async fn open_operator(
+    persistence: PersistenceSelector,
+    config: &ConfigSource,
+) -> anyhow::Result<Arc<dyn crate::operator_task::OperatorPersistence>> {
+    persistence(crate::config::database_url(config)?)?
+        .operator_persistence(config)
+        .await
 }
 
 async fn ensure_system_tenant_material(
@@ -193,7 +204,7 @@ async fn ensure_system_tenant_material(
     Ok(())
 }
 
-async fn run_admin_provision(launcher: &dyn PersistenceLauncher) -> anyhow::Result<()> {
+async fn run_admin_provision(persistence: PersistenceSelector) -> anyhow::Result<()> {
     let config = ConfigSource::load().map_err(|_| admin_provision_input_error())?;
     let configured_deployment_id = config
         .required_string("DEPLOYMENT_ID")
@@ -235,7 +246,9 @@ async fn run_admin_provision(launcher: &dyn PersistenceLauncher) -> anyhow::Resu
     .await
     .map_err(|_| admin_provision_error())?;
 
-    let receipt = launcher
+    let receipt = crate::config::database_url(&config)
+        .and_then(persistence)
+        .map_err(|_| admin_provision_error())?
         .admin_provisioner(&config)
         .await
         .map_err(|_| admin_provision_error())?
@@ -354,12 +367,12 @@ fn admin_provision_rejection_for_error(
     }
 }
 
-async fn run_audit_anchor_worker(launcher: &dyn PersistenceLauncher) -> anyhow::Result<()> {
+async fn run_audit_anchor_worker(persistence: PersistenceSelector) -> anyhow::Result<()> {
     let config = ConfigSource::load_for_audit_anchor_worker()?;
     let _observability = crate::bootstrap::observability::init(&config)?;
     let (database_url, database_max_connections, worker_config) =
         crate::adapters::audit_anchor::worker_config_from_source(&config)?;
-    let repository = launcher
+    let repository = persistence(&database_url)?
         .audit_exporter(&database_url, database_max_connections)
         .await?;
     tokio::select! {
@@ -372,11 +385,12 @@ async fn run_audit_anchor_worker(launcher: &dyn PersistenceLauncher) -> anyhow::
 }
 
 async fn run_server(
-    persistence: &dyn PersistenceLauncher,
+    default_database_url: &'static str,
+    persistence: PersistenceSelector,
     transient_state: &dyn TransientStateLauncher,
     avatar_object_store: &dyn AvatarObjectStoreLauncher,
 ) -> anyhow::Result<()> {
-    match crate::config::prepare_server_config(persistence.default_database_url())? {
+    match crate::config::prepare_server_config(default_database_url)? {
         ServerConfigPreparation::Ready => {}
         ServerConfigPreparation::Created(path) => {
             eprintln!(
@@ -386,7 +400,9 @@ async fn run_server(
         }
     }
     let config = ConfigSource::load()?;
-    let bindings = persistence.server_bindings(&config).await?;
+    let bindings = persistence(crate::config::database_url(&config)?)?
+        .server_bindings(&config)
+        .await?;
     let data_directory =
         config.persistent_path("DATA_DIR", Some(crate::config::DEFAULT_DATA_DIR))?;
     let operator_states = crate::operator_task::retention_state_directories(

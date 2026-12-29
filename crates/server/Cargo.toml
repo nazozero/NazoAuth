@@ -13,12 +13,17 @@ path = "src/main.rs"
 test = false
 
 [[example]]
+name = "token_repository_bench"
+required-features = ["rocksdb"]
+
+[[example]]
 name = "mdoc_http_performance"
 path = "examples/mdoc_http_performance/main.rs"
 test = false
 
 [features]
 default = ["embedded-state"]
+rocksdb = ["dep:nazo-rocksdb"]
 embedded-state = ["nazo-valkey/embedded"]
 
 [dependencies]
@@ -56,6 +61,7 @@ nazo-operator-protocol.workspace = true
 nazo-passkey.workspace = true
 nazo-persistence.workspace = true
 nazo-postgres.workspace = true
+nazo-rocksdb = { workspace = true, optional = true }
 nazo-runtime-modules.workspace = true
 nazo-scim-events.workspace = true
 nazo-valkey.workspace = true

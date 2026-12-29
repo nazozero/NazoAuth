@@ -45,7 +45,10 @@ fn embedded_state_requires_a_local_absolute_directory() {
         "file:///state?q",
         "file:///state#fragment",
     ] {
-        assert!(state_directory(value).is_err(), "{value}");
+        assert!(
+            crate::launchers::local_directory("VALKEY_URL", value).is_err(),
+            "{value}"
+        );
     }
 }
 

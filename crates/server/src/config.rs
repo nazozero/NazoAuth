@@ -1134,8 +1134,12 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-pub fn database_url(source: &ConfigSource) -> anyhow::Result<String> {
-    source.required_string("DATABASE_URL")
+pub fn database_url(source: &ConfigSource) -> anyhow::Result<&str> {
+    source
+        .get("DATABASE_URL")
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .context("DATABASE_URL is required")
 }
 
 pub fn database_max_connections(source: &ConfigSource) -> anyhow::Result<usize> {

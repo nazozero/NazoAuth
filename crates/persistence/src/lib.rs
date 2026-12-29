@@ -8,15 +8,21 @@
 
 pub mod audit_chain;
 pub mod audit_wire;
+pub mod authorization;
+pub mod client_registration;
 pub mod control_plane;
 pub mod directory_control;
 pub mod maintenance;
+mod mfa_keys;
 pub mod openid4vc;
 pub mod operator;
+pub mod runtime_wire;
 pub mod tenant_resources;
+pub mod tokens;
 
 pub use control_plane::*;
 pub use maintenance::*;
+pub use mfa_keys::{MfaTotpKey, MfaTotpKeyError, MfaTotpKeyRing};
 pub use openid4vc::*;
 pub use operator::*;
 
@@ -67,6 +73,20 @@ pub struct SecurityAuditEvent {
     pub event_category: String,
     pub payload: serde_json::Value,
     pub occurred_at: jiff::Timestamp,
+}
+
+impl SecurityAuditEvent {
+    /// Stable identifiers accepted by durable audit stores.
+    #[must_use]
+    pub fn has_valid_identity(&self) -> bool {
+        fn valid(value: &str) -> bool {
+            let mut chars = value.bytes();
+            value.len() <= 64
+                && chars.next().is_some_and(|first| first.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        }
+        !self.event_id.is_nil() && valid(&self.event_type) && valid(&self.event_category)
+    }
 }
 
 /// Append-only security-ledger capability used by the application audit

@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use nazo_server::launchers::object_store::AvatarObjectStoreLauncher;
-use nazo_server::launchers::postgres::PostgresLauncher;
 use nazo_server::launchers::valkey::RespTransientStateLauncher;
+use nazo_server::launchers::{persistence, postgres::DEFAULT_DATABASE_URL};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     nazo_server::cli::run(
         std::env::args(),
-        Arc::new(PostgresLauncher),
+        DEFAULT_DATABASE_URL,
+        persistence,
         Arc::new(RespTransientStateLauncher),
         Arc::new(AvatarObjectStoreLauncher),
     )

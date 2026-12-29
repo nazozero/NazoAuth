@@ -14,7 +14,7 @@ use nazo_postgres::{
     TokenRepository,
 };
 
-const DEFAULT_DATABASE_URL: &str = "postgresql://postgres:postgres@127.0.0.1:5432/oauth";
+pub const DEFAULT_DATABASE_URL: &str = "postgresql://postgres:postgres@127.0.0.1:5432/oauth";
 const OPERATOR_DATABASE_MAX_CONNECTIONS: usize = 2;
 const ADMIN_PROVISION_DATABASE_MAX_CONNECTIONS: usize = 2;
 const MIGRATION_RUNTIME_ROLE_ENV: &str = "NAZOAUTH_MIGRATION_RUNTIME_ROLE";
@@ -140,10 +140,6 @@ impl OperatorPersistence for PostgresOperatorPersistence {
 pub struct PostgresLauncher;
 
 impl PersistenceLauncher for PostgresLauncher {
-    fn default_database_url(&self) -> &'static str {
-        DEFAULT_DATABASE_URL
-    }
-
     fn server_bindings<'a>(
         &'a self,
         source: &'a ConfigSource,
@@ -174,7 +170,7 @@ impl PersistenceLauncher for PostgresLauncher {
         source: &'a ConfigSource,
     ) -> LauncherFuture<'a, Arc<dyn OperatorPersistence>> {
         Box::pin(async move {
-            let database_url = config::database_url(source)?;
+            let database_url = config::database_url(source)?.to_owned();
             let pool = nazo_postgres::create_pool(
                 database_url.clone(),
                 OPERATOR_DATABASE_MAX_CONNECTIONS,

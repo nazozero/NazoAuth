@@ -56,7 +56,7 @@ async fn open_state(
             None => source
                 .persistent_path("DATA_DIR", Some(crate::config::DEFAULT_DATA_DIR))?
                 .join("state"),
-            Some(url) if url.starts_with("file:") => state_directory(url)?,
+            Some(url) if url.starts_with("file:") => super::local_directory("VALKEY_URL", url)?,
             Some(url) => return Ok(RespClient::connect(url, timeout, deployment_id, epoch).await?),
         };
         Ok(RespClient::open_embedded(path, timeout, deployment_id, epoch).await?)
@@ -70,26 +70,6 @@ async fn open_state(
         );
         Ok(RespClient::connect(url, timeout, deployment_id, epoch).await?)
     }
-}
-
-#[cfg(feature = "embedded-state")]
-fn state_directory(url: &str) -> anyhow::Result<std::path::PathBuf> {
-    let uri = url::Url::parse(url)?;
-    anyhow::ensure!(
-        url.starts_with("file:/")
-            && uri.host().is_none()
-            && uri.query().is_none()
-            && uri.fragment().is_none(),
-        "VALKEY_URL must name an absolute local file URL without query or fragment"
-    );
-    let path = uri
-        .to_file_path()
-        .map_err(|_| anyhow::anyhow!("invalid state directory"))?;
-    anyhow::ensure!(
-        path.parent().is_some(),
-        "state directory cannot be the filesystem root"
-    );
-    Ok(path)
 }
 
 #[cfg(test)]

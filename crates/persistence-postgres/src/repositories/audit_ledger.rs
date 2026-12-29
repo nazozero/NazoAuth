@@ -808,10 +808,8 @@ struct SecurityAuditBatchMemberRow {
 }
 
 fn validate_event(event: &SecurityAuditEvent) -> Result<(), RepositoryError> {
-    if event.event_id.is_nil()
+    if !event.has_valid_identity()
         || event.event_type == "authorization_decision_committed"
-        || !valid_identifier(&event.event_type)
-        || !valid_identifier(&event.event_category)
         || !event.payload.is_object()
     {
         return Err(RepositoryError::Unexpected(
@@ -839,16 +837,6 @@ fn validate_event_for_transaction(event: &SecurityAuditEvent) -> Result<(), dies
                 error.to_string(),
             )))
         })
-}
-
-fn valid_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_lowercase()
-        && value.len() <= 64
-        && chars.all(|value| value.is_ascii_lowercase() || value.is_ascii_digit() || value == '_')
 }
 
 fn invariant_error(message: &'static str) -> diesel::result::Error {

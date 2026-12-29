@@ -88,6 +88,10 @@ uses PostgreSQL and embedded Nazo-State by default. Its named volume survives
 container replacement. Existing Valkey deployments should use `compose.valkey.yml`
 alongside `compose.yml` to keep their state.
 
+Single-process deployments can build `nazoauth` with the optional
+[RocksDB adapter](docs/operations/rocksdb.md) for durable data. This choice
+is independent of embedded Nazo-State or remote RESP for transient state.
+
 For a WASM deployment with Cloudflare D1, see the
 [Cloudflare Workers adapter](docs/operations/cloudflare-workers.md) and its
 [comparison with native deployment](docs/operations/worker-native-comparison.md).

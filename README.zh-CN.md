@@ -80,6 +80,9 @@ Implicit、Hybrid、密码授权、未签名 Request Object 和 CIBA push 不受
 PostgreSQL 和嵌入式 Nazo-State。容器重建后会复用命名卷中的状态。已有 Valkey 部署请同时
 加载 `compose.yml` 和 `compose.valkey.yml`，继续使用原有数据。
 
+单进程部署可在构建 `nazoauth` 时启用 [RocksDB 适配器](docs/operations/rocksdb.md)，
+将持久数据保存在本地目录。短期状态仍可独立选择嵌入式 Nazo-State 或远程 RESP。
+
 使用 Cloudflare D1 的 WASM 部署方式见
 [Cloudflare Workers 适配器指南](docs/operations/cloudflare-workers.md)和
 [Worker 与原生部署的功能对照](docs/operations/worker-native-comparison.md)。
