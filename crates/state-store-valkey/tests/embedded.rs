@@ -9,8 +9,14 @@ async fn embedded_replay_is_atomic_scoped_and_durable() {
     let path = tempfile::tempdir().unwrap();
     let epoch = Uuid::now_v7();
     let tenant = TenantId::new(Uuid::now_v7()).unwrap();
-    let open = || RespClient::open_embedded(&path, Duration::from_secs(5), "test", epoch);
+    let state = path.path().join("state");
+    let open = || RespClient::open_embedded(&state, Duration::from_secs(5), "test", epoch);
     let client = open().await.unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(state.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
     client.health_check().await.unwrap();
     let store = ReplayStore::new(&client.for_tenant(tenant));
     let deadline = jiff::Timestamp::now().as_second() + 120;

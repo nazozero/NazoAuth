@@ -124,10 +124,22 @@ async fn maintain(store: std::sync::Weak<WriteStore>) -> io::Result<()> {
 
 impl Embedded {
     pub(crate) async fn open(path: PathBuf, timeout: Duration) -> Result<Self, Error> {
-        let store = tokio::task::spawn_blocking(move || WriteStore::open(path))
-            .await
-            .map_err(|_| Error::embedded(ErrorKind::Unavailable))?
-            .map_err(store_error)?;
+        let store = tokio::task::spawn_blocking(move || {
+            // WAL records include session and delivery data. Restrict new directories
+            // at creation without changing permissions on an existing mount.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&path)?;
+            }
+            WriteStore::open(path)
+        })
+        .await
+        .map_err(|_| Error::embedded(ErrorKind::Unavailable))?
+        .map_err(store_error)?;
         let store = Arc::new(store);
         let maintenance = tokio::spawn(maintain(Arc::downgrade(&store)));
         Ok(Self {

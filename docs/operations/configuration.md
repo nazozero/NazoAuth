@@ -121,8 +121,10 @@ ABI. Use `sslmode=require` for remote or untrusted networks and
 
 With `VALKEY_URL` omitted, the native server opens `DATA_DIR/state` exclusively.
 To select a different directory, set `VALKEY_URL: "file:///var/lib/nazo_oauth/state"`.
-Use a local filesystem writable only by the service account. [Compose](deployment.md#source-tree-development-sandbox)
-mounts the named volume `nazo_state` there. The adapter reads directly from
+Keep the local directory private to the service account. On Unix the adapter
+creates new directories with mode `0700` and preserves existing permissions.
+[Compose](deployment.md#source-tree-development-sandbox) mounts the named
+volume `nazo_state` there. The adapter reads directly from
 the Nazo-State core and runs native WriteStore transactions on Tokio's blocking
 pool. A successful write means the OS accepted the complete WAL frame. An
 application crash leaves that write recoverable on the same healthy host and
