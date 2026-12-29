@@ -92,10 +92,15 @@ class ReleaseGovernanceTests(unittest.TestCase):
                 for pinned in (
                     "ca-certificates",
                     "gzip=",
+                    "libc-bin=",
+                    "libc6=",
                     "libpcre2-8-0=",
                     "libsqlite3-0=",
                     "libzstd1=",
+                    "login.defs=",
+                    "passwd=",
                     "perl-base=",
+                    "zlib1g=",
                 ):
                     self.assertIn(pinned, packages)
                 for package, version in re.findall(r"(\S+)=([^\s\\]*)", packages):
