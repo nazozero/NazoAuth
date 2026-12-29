@@ -33,21 +33,42 @@ Requirements:
 - Docker Engine or another Compose-compatible container runtime;
 - Docker Compose v2.
 
-From the repository root:
+New single-server deployments use PostgreSQL and embedded Nazo-State. For an
+existing Valkey deployment, keep the same Compose project and credentials and
+follow the Valkey instructions below. From the repository root:
 
 ```sh
 export NAZOAUTH_POSTGRES_PASSWORD='replace-with-a-unique-runtime-password'
 export NAZOAUTH_POSTGRES_LIFECYCLE_PASSWORD='replace-with-a-different-lifecycle-password'
 export NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY_ID='deployment-signing-root'
 export NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-export NAZOAUTH_VALKEY_PASSWORD='replace-with-a-unique-valkey-password'
 export NAZOAUTH_VALKEY_STATE_EPOCH='replace-with-a-new-uuidv7'
 docker compose up -d --build
 docker compose ps
 ```
 
-Generate the signing-key wrapping root once and retain it with this database.
-Reuse it when restarting the deployment.
+Generate the signing-key wrapping root and state epoch once. Keep them with the
+database and reuse them for ordinary restarts and container replacement.
+The `nazo_state` volume holds the WAL and checkpoints at
+`/var/lib/nazo_oauth/state`. The `instance_data` volume holds the deployment ID.
+Keep both volumes and run only one server per embedded store. For a custom
+Docker deployment, mount persistent storage at `DATA_DIR` or at each of its
+stateful subdirectories. A custom `file:` URL outside `DATA_DIR` needs its own
+writable mount. Use owner `10001:10001` and mode `0700` for the state directory.
+
+**Valkey deployments** use the same PostgreSQL settings, signing root and
+state epoch. Provide the existing password and include the override in every
+Compose command:
+
+```sh
+export NAZOAUTH_VALKEY_PASSWORD='replace-with-the-valkey-password'
+docker compose -f compose.yml -f compose.valkey.yml up -d --build
+```
+
+This starts Valkey with the original `valkey_data` volume. If the password is
+set without the override, initialization stops to avoid switching to an empty
+store. Switching backends does not migrate sessions, counters or replay markers.
+Multiple application replicas must use a shared [RESP service](configuration.md#transient-state).
 
 Replace every placeholder before starting Compose. Passwords are embedded in
 connection URLs, so restrict them to RFC 3986 unreserved characters
@@ -94,10 +115,9 @@ Replace `<exact-ingress-peer-cidr>` with the address NazoAuth observes for the
 TLS terminator. The Compose path is a trusted-proxy deployment; it does not
 mount the server certificate and client-CA files required by direct TLS.
 
-Compose starts PostgreSQL and Valkey with the explicitly supplied credentials,
-runs migrations through the lifecycle PostgreSQL role, and then starts the
-server with the separate runtime role. Migration startup depends only on
-PostgreSQL; Valkey readiness is required only by the server.
+Compose prepares the volumes and starts PostgreSQL, runs migrations through
+the lifecycle role, then starts the server with the separate runtime role.
+Only the server waits for Valkey readiness when using the override.
 With the unmodified loopback origin and port, open:
 
 - `http://127.0.0.1:8000/health` for dependency readiness
@@ -121,7 +141,7 @@ can test a local listener while retaining certificate verification.
 The first source build requires network access to download Rust dependencies.
 Later builds reuse the local container cache.
 
-The default is a loopback-only evaluation deployment. PostgreSQL, Valkey, and
+The default is a loopback-only evaluation deployment. PostgreSQL, transient state, and
 application state—including signing keys, avatars, generated application secrets,
 administrator-provisioning receipts, and the UI release cache—use named volumes and survive
 `docker compose down`. Do not use `docker compose down -v` unless deleting all
@@ -332,11 +352,11 @@ restore a verified backup for database rollback.
 The bundled topology is a single-node deployment. Before relying on it for
 production:
 
-- back up the Compose database, Valkey state, and generated application secrets;
-- retain the explicitly configured PostgreSQL and Valkey credentials in an
+- back up PostgreSQL, transient state, deployment identity, and generated application secrets;
+- retain the PostgreSQL and any Valkey credentials in an
   appropriate secret manager;
 - define backup and restore procedures;
-- monitor PostgreSQL, Valkey, disk usage, and `/health`; use `/live` only for
+- monitor PostgreSQL, the selected state backend, disk usage, and `/health`; use `/live` only for
   process restart decisions;
 - keep encrypted keysets in durable storage, protect the wrapping root
   separately, and retain the configured avatar objects;

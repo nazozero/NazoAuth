@@ -1,6 +1,5 @@
 use super::*;
 use crate::ErrorKind;
-use fred::prelude::LuaInterface;
 use std::time::Duration;
 
 fn authorization() -> AvatarUploadAuthorization {
@@ -60,12 +59,14 @@ async fn malformed_upload_state_cannot_be_claimed_or_published() {
     );
     assert_eq!(
         store
-            .record_candidate(
+            .transition(
                 authorization.user_id,
                 &authorization.upload_id,
                 "1",
-                "etag",
-                "final"
+                AvatarEdit::Record {
+                    version: "etag".into(),
+                    id: "final".into()
+                }
             )
             .await
             .unwrap_err()
@@ -75,11 +76,10 @@ async fn malformed_upload_state_cannot_be_claimed_or_published() {
     assert_eq!(
         store
             .transition(
-                COMPLETE_SCRIPT,
                 authorization.user_id,
                 &authorization.upload_id,
                 "1",
-                Some("final")
+                AvatarEdit::Complete("final".into())
             )
             .await
             .unwrap_err()
@@ -174,15 +174,7 @@ async fn generation_is_the_only_owner_state_and_completion_discards_preparation(
     AvatarUploadStatePort::create(&store, &authorization, 60)
         .await
         .unwrap();
-    let deadline: i64 = connection
-        .client
-        .eval(
-            "return redis.call('PEXPIRETIME', KEYS[1])",
-            connection.state_keys(vec![key.clone()]),
-            Vec::<String>::new(),
-        )
-        .await
-        .unwrap();
+    let deadline = deadline_ms(&connection, &key).await;
     let lease = Timestamp::now() + jiff::SignedDuration::from_secs(30);
     let AvatarUploadClaim::Pending {
         ownership_token: first,
@@ -284,15 +276,7 @@ async fn generation_is_the_only_owner_state_and_completion_discards_preparation(
             "final_object_id": "final",
         })
     );
-    let after: i64 = connection
-        .client
-        .eval(
-            "return redis.call('PEXPIRETIME', KEYS[1])",
-            connection.state_keys(vec![key]),
-            Vec::<String>::new(),
-        )
-        .await
-        .unwrap();
+    let after = deadline_ms(&connection, &key).await;
     assert_eq!(
         after, deadline,
         "no transition may renew the storage deadline"
@@ -306,4 +290,21 @@ async fn generation_is_the_only_owner_state_and_completion_discards_preparation(
             final_object_id: "final".to_owned(),
         }
     );
+}
+
+async fn deadline_ms(connection: &RespConnection, key: &str) -> i64 {
+    use fred::prelude::LuaInterface;
+    let key = connection.state_key(key.to_owned());
+    match &connection.client {
+        Transport::Remote(client) => client
+            .eval(
+                "return redis.call('PEXPIRETIME', KEYS[1])",
+                vec![key],
+                Vec::<String>::new(),
+            )
+            .await
+            .unwrap(),
+        #[cfg(feature = "embedded")]
+        Transport::Embedded(db) => db.snapshot(&key).unwrap().unwrap().1,
+    }
 }
