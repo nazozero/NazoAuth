@@ -572,3 +572,20 @@ checks; fixture identity assertions use the actual tenant/JTI key.
 PG health projection and stale ACK rejection. The host checkpoint test retains
 all four committed-checkpoint presence checks after removing unused local copies.
 Existing mTLS tests still reject future/expired DER and validate current trust.
+
+### RESP and embedded state
+
+Run `cargo test --locked -p nazo-valkey --features embedded -- embedded` to test
+local WAL recovery, replay, tenant isolation, session rotation, authorization,
+delivery, CIBA, device grants and avatar leases. To run both transports,
+set `VALKEY_URL` to a disposable standalone Redis-compatible service with
+Lua enabled and run
+`cargo test --locked -p nazo-valkey --features embedded -- --test-threads=1`.
+The remote tests write test keys.
+
+Run `bash scripts/test_embedded_compose.sh IMAGE` with a locally built NazoAuth
+image and Docker Compose. In a disposable project it checks that PostgreSQL 19
+rejects the 18 volume, restores the database into a separate volume, and can
+serve the migrated tenant. It forcibly replaces the server and checks that the
+token admission limit persists, then reopens the original data on 18. Cleanup
+removes only the test volumes.

@@ -1,3 +1,4 @@
+use crate::connection::Transport;
 use jiff::Timestamp;
 use nazo_identity::{
     AvatarUploadAuthorization, AvatarUploadClaim, TenantId, UserId,
@@ -136,7 +137,7 @@ redis.call('SET', KEYS[1], cjson.encode(state), 'KEEPTTL')
 return 'applied'
 "#;
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 /// Initial authorization only. Later-stage fields are installed by their
 /// owning atomic transition, never serialized as unused placeholders.
@@ -188,7 +189,7 @@ enum AvatarUploadClaimWire {
 }
 
 #[derive(Debug, Deserialize)]
-struct AvatarUploadAuthorizationWire {
+pub(crate) struct AvatarUploadAuthorizationWire {
     upload_id: String,
     tenant_id: Uuid,
     user_id: Uuid,
@@ -226,11 +227,11 @@ impl TryFrom<AvatarUploadAuthorizationWire> for AvatarUploadAuthorization {
 
 #[derive(Clone, Debug)]
 pub struct AvatarUploadStateStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl AvatarUploadStateStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -246,16 +247,27 @@ impl AvatarUploadStateStore {
         upload_id: &str,
         lease_until: Timestamp,
     ) -> Result<AvatarUploadClaim, Error> {
-        let reply = command::eval_string(
-            &self.connection,
-            CLAIM_SCRIPT,
-            vec![Self::key(upload_id)],
-            vec![
-                user_id.as_uuid().to_string(),
-                lease_until.as_second().to_string(),
-            ],
-        )
-        .await?;
+        let scoped = self.connection.state_key(Self::key(upload_id));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    CLAIM_SCRIPT,
+                    vec![scoped],
+                    vec![
+                        user_id.as_uuid().to_string(),
+                        lease_until.as_second().to_string(),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .claim_avatar(scoped, user_id, lease_until.as_second())
+                    .await;
+            }
+        }?;
         match reply.as_str() {
             "missing" => Ok(AvatarUploadClaim::Missing),
             "busy" => Ok(AvatarUploadClaim::Busy),
@@ -293,59 +305,51 @@ impl AvatarUploadStateStore {
 
     async fn transition(
         &self,
-        script: &'static str,
         user_id: UserId,
         upload_id: &str,
         ownership_token: &str,
-        final_object_id: Option<&str>,
+        edit: AvatarEdit,
     ) -> Result<bool, Error> {
-        let mut args = vec![user_id.as_uuid().to_string(), ownership_token.to_owned()];
-        if let Some(final_object_id) = final_object_id {
-            args.push(final_object_id.to_owned());
-        }
-        match command::eval_string(&self.connection, script, vec![Self::key(upload_id)], args)
-            .await?
-            .as_str()
-        {
-            "applied" => Ok(true),
-            "rejected" => Ok(false),
-            "corrupt" => Err(Error::corrupt_data("malformed avatar upload state")),
-            reply => Err(Error::unexpected(format!(
-                "unexpected avatar upload transition result {reply:?}"
-            ))),
+        let key = self.connection.state_key(Self::key(upload_id));
+        match &self.connection.client {
+            Transport::Remote(client) => {
+                let mut args = vec![user_id.as_uuid().to_string(), ownership_token.to_owned()];
+                let script = match edit {
+                    AvatarEdit::Release => RELEASE_SCRIPT,
+                    AvatarEdit::Complete(id) => {
+                        args.push(id);
+                        COMPLETE_SCRIPT
+                    }
+                    AvatarEdit::Record { version, id } => {
+                        args.extend([version, id]);
+                        RECORD_CANDIDATE_SCRIPT
+                    }
+                };
+                match command::eval_string(client, script, vec![key], args)
+                    .await?
+                    .as_str()
+                {
+                    "applied" => Ok(true),
+                    "rejected" => Ok(false),
+                    "corrupt" => Err(Error::corrupt_data("malformed avatar upload state")),
+                    _ => Err(Error::unexpected(
+                        "unexpected avatar upload transition result",
+                    )),
+                }
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                db.edit_avatar(key, user_id, ownership_token.to_owned(), edit)
+                    .await
+            }
         }
     }
+}
 
-    async fn record_candidate(
-        &self,
-        user_id: UserId,
-        upload_id: &str,
-        ownership_token: &str,
-        staged_version: &str,
-        final_object_id: &str,
-    ) -> Result<bool, Error> {
-        match command::eval_string(
-            &self.connection,
-            RECORD_CANDIDATE_SCRIPT,
-            vec![Self::key(upload_id)],
-            vec![
-                user_id.as_uuid().to_string(),
-                ownership_token.to_owned(),
-                staged_version.to_owned(),
-                final_object_id.to_owned(),
-            ],
-        )
-        .await?
-        .as_str()
-        {
-            "applied" => Ok(true),
-            "rejected" => Ok(false),
-            "corrupt" => Err(Error::corrupt_data("malformed avatar upload state")),
-            reply => Err(Error::unexpected(format!(
-                "unexpected avatar upload candidate result {reply:?}"
-            ))),
-        }
-    }
+pub(crate) enum AvatarEdit {
+    Release,
+    Complete(String),
+    Record { version: String, id: String },
 }
 
 impl AvatarUploadStatePort for AvatarUploadStateStore {
@@ -395,11 +399,10 @@ impl AvatarUploadStatePort for AvatarUploadStateStore {
     ) -> RepositoryFuture<'a, bool> {
         Box::pin(async move {
             self.transition(
-                COMPLETE_SCRIPT,
                 user_id,
                 upload_id,
                 ownership_token,
-                Some(final_object_id),
+                AvatarEdit::Complete(final_object_id.to_owned()),
             )
             .await
             .map_err(crate::identity_repository_error)
@@ -415,13 +418,14 @@ impl AvatarUploadStatePort for AvatarUploadStateStore {
         final_object_id: &'a str,
     ) -> RepositoryFuture<'a, bool> {
         Box::pin(async move {
-            AvatarUploadStateStore::record_candidate(
-                self,
+            self.transition(
                 user_id,
                 upload_id,
                 ownership_token,
-                staged_version,
-                final_object_id,
+                AvatarEdit::Record {
+                    version: staged_version.to_owned(),
+                    id: final_object_id.to_owned(),
+                },
             )
             .await
             .map_err(crate::identity_repository_error)
@@ -435,7 +439,7 @@ impl AvatarUploadStatePort for AvatarUploadStateStore {
         ownership_token: &'a str,
     ) -> RepositoryFuture<'a, bool> {
         Box::pin(async move {
-            self.transition(RELEASE_SCRIPT, user_id, upload_id, ownership_token, None)
+            self.transition(user_id, upload_id, ownership_token, AvatarEdit::Release)
                 .await
                 .map_err(crate::identity_repository_error)
         })

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Valkey composition adapter for the backend-neutral authorization server.
+//! Embedded Nazo-State and RESP bindings for the authorization server.
 //!
 //! This crate owns tenant namespace binding and translation into semantic
 //! transient-state ports. Persistent storage is
@@ -22,11 +22,11 @@ use nazo_oauth_server::ports::{
 };
 
 #[derive(Clone)]
-struct ValkeyHealth {
-    connection: nazo_valkey::ValkeyConnection,
+struct RespHealth {
+    connection: nazo_valkey::RespConnection,
 }
 
-impl TransientStateHealthPort for ValkeyHealth {
+impl TransientStateHealthPort for RespHealth {
     fn check(&self) -> TransientStateFuture<'_, ()> {
         Box::pin(async move {
             self.connection
@@ -38,11 +38,11 @@ impl TransientStateHealthPort for ValkeyHealth {
 }
 
 #[derive(Clone)]
-struct ValkeyCibaPingDelivery {
+struct RespCibaPingDelivery {
     store: nazo_valkey::CibaStore,
 }
 
-impl CibaPingDeliveryPort for ValkeyCibaPingDelivery {
+impl CibaPingDeliveryPort for RespCibaPingDelivery {
     fn claim_due<'a>(
         &'a self,
         now: i64,
@@ -72,11 +72,11 @@ impl CibaPingDeliveryPort for ValkeyCibaPingDelivery {
 }
 
 #[derive(Clone)]
-struct ValkeyFapiHttpSignatureReplay {
+struct RespFapiHttpSignatureReplay {
     store: nazo_valkey::ReplayStore,
 }
 
-impl FapiHttpSignatureReplayStore for ValkeyFapiHttpSignatureReplay {
+impl FapiHttpSignatureReplayStore for RespFapiHttpSignatureReplay {
     fn consume<'a>(
         &'a self,
         tenant_id: nazo_identity::TenantId,
@@ -113,34 +113,32 @@ impl FapiHttpSignatureReplayStore for ValkeyFapiHttpSignatureReplay {
 }
 
 #[derive(Clone)]
-struct ValkeyProvider {
-    connection: nazo_valkey::ValkeyConnection,
+struct RespProvider {
+    connection: nazo_valkey::RespConnection,
 }
 
 #[derive(Clone)]
-struct ValkeyProviderFactory {
-    client: nazo_valkey::ValkeyClient,
+struct RespProviderFactory {
+    client: nazo_valkey::RespClient,
 }
 
-impl TenantTransientStateFactory for ValkeyProviderFactory {
+impl TenantTransientStateFactory for RespProviderFactory {
     fn for_tenant(
         &self,
         tenant_id: nazo_identity::TenantId,
     ) -> Result<ServerTransientStateBindings, TransientStateError> {
-        Ok(ServerTransientStateBindings::new(Arc::new(
-            ValkeyProvider {
-                connection: self.client.for_tenant(tenant_id),
-            },
-        )))
+        Ok(ServerTransientStateBindings::new(Arc::new(RespProvider {
+            connection: self.client.for_tenant(tenant_id),
+        })))
     }
 }
 
 #[derive(Clone)]
-struct ValkeyTenantDirectoryCache {
+struct RespTenantDirectoryCache {
     cache: nazo_valkey::TenantDirectoryCache,
 }
 
-impl TenantDirectoryCachePort for ValkeyTenantDirectoryCache {
+impl TenantDirectoryCachePort for RespTenantDirectoryCache {
     fn load(
         &self,
     ) -> TransientStateFuture<'_, Option<Arc<nazo_identity::TenantDirectorySnapshot>>> {
@@ -160,9 +158,9 @@ impl TenantDirectoryCachePort for ValkeyTenantDirectoryCache {
     }
 }
 
-impl ServerTransientStateProvider for ValkeyProvider {
+impl ServerTransientStateProvider for RespProvider {
     fn health(&self) -> Arc<dyn TransientStateHealthPort> {
-        Arc::new(ValkeyHealth {
+        Arc::new(RespHealth {
             connection: self.connection.clone(),
         })
     }
@@ -186,7 +184,7 @@ impl ServerTransientStateProvider for ValkeyProvider {
     }
 
     fn ciba_ping_deliveries(&self) -> Arc<dyn CibaPingDeliveryPort> {
-        Arc::new(ValkeyCibaPingDelivery {
+        Arc::new(RespCibaPingDelivery {
             store: nazo_valkey::CibaStore::new(&self.connection),
         })
     }
@@ -208,7 +206,7 @@ impl ServerTransientStateProvider for ValkeyProvider {
     }
 
     fn fapi_http_signature_replay(&self) -> Arc<dyn FapiHttpSignatureReplayStore> {
-        Arc::new(ValkeyFapiHttpSignatureReplay {
+        Arc::new(RespFapiHttpSignatureReplay {
             store: nazo_valkey::ReplayStore::new(&self.connection),
         })
     }
@@ -267,12 +265,12 @@ fn map_transient_state_error(error: nazo_valkey::Error) -> TransientStateError {
 }
 
 /// Constructs semantic state bindings from an already connected client.
-pub fn server_state_bindings(client: nazo_valkey::ValkeyClient) -> ServerStateBackendBindings {
+pub fn server_state_bindings(client: nazo_valkey::RespClient) -> ServerStateBackendBindings {
     ServerStateBackendBindings::new(
-        Arc::new(ValkeyProviderFactory {
+        Arc::new(RespProviderFactory {
             client: client.clone(),
         }),
-        Arc::new(ValkeyTenantDirectoryCache {
+        Arc::new(RespTenantDirectoryCache {
             cache: nazo_valkey::TenantDirectoryCache::new(&client),
         }),
     )

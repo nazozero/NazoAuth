@@ -1,10 +1,11 @@
+use crate::connection::Transport;
 use std::borrow::Cow;
 
 use nazo_identity::{UserId, session::SessionRecord};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const ADVANCE_UPSTREAM_SCOPE: &str = r#"
 local cutoff = tonumber(ARGV[1])
@@ -147,11 +148,11 @@ impl StoredSession {
 
 #[derive(Clone, Debug)]
 pub struct SessionStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl SessionStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -186,14 +187,22 @@ impl SessionStore {
             if upstream.expires_at <= jiff::Timestamp::now().as_second() {
                 return Ok(None);
             }
-            let reply = command::eval_string(
-                &self.connection,
-                CHECK_UPSTREAM_SCOPE,
-                upstream.keys().map(upstream_key).collect::<Vec<_>>(),
-                vec![upstream.started_at.to_string()],
-            )
-            .await?;
-            if reply != "active" {
+            let scoped = self
+                .connection
+                .state_keys(upstream.keys().map(upstream_key).collect::<Vec<_>>());
+            let reply = match &self.connection.client {
+                Transport::Remote(client) => command::eval_string(
+                    client,
+                    CHECK_UPSTREAM_SCOPE,
+                    scoped,
+                    vec![upstream.started_at.to_string()],
+                )
+                .await
+                .map(|s| s == "active"),
+                #[cfg(feature = "embedded")]
+                Transport::Embedded(db) => db.upstream_active(&scoped, upstream.started_at),
+            }?;
+            if !reply {
                 return Ok(None);
             }
         }
@@ -209,13 +218,22 @@ impl SessionStore {
         cutoff: i64,
         retain_until: i64,
     ) -> Result<(), Error> {
-        command::eval_string(
-            &self.connection,
-            ADVANCE_UPSTREAM_SCOPE,
-            keys,
-            vec![cutoff.to_string(), retain_until.to_string()],
-        )
-        .await?;
+        let scoped = self.connection.state_keys(keys);
+        match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    ADVANCE_UPSTREAM_SCOPE,
+                    scoped,
+                    vec![cutoff.to_string(), retain_until.to_string()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db.advance_upstream(scoped, cutoff, retain_until).await;
+            }
+        }?;
         Ok(())
     }
 
@@ -294,13 +312,25 @@ impl nazo_identity::ports::LoginSessionPort for SessionStore {
             if let Some(previous_session_id) = previous_session_id {
                 keys.push(keys::session(previous_session_id));
             }
-            let reply = command::eval_string(
-                &self.connection,
-                CREATE_REPLACING_SESSION_SCRIPT,
-                keys,
-                vec![raw, ttl_seconds.to_string()],
-            )
-            .await
+            let scoped = self.connection.state_keys(keys);
+            let reply = match &self.connection.client {
+                Transport::Remote(client) => {
+                    command::eval_string(
+                        client,
+                        CREATE_REPLACING_SESSION_SCRIPT,
+                        scoped,
+                        vec![raw, ttl_seconds.to_string()],
+                    )
+                    .await
+                }
+                #[cfg(feature = "embedded")]
+                Transport::Embedded(db) => {
+                    return db
+                        .create_session(scoped, raw, ttl_seconds)
+                        .await
+                        .map_err(crate::identity_repository_error);
+                }
+            }
             .map_err(crate::identity_repository_error)?;
             match reply.as_str() {
                 "created" => Ok(nazo_identity::ports::LoginSessionCreate::Created),
@@ -362,20 +392,37 @@ impl nazo_identity::ports::SessionStorePort for SessionStore {
                         "failed to serialize replacement session: {error}"
                     ))
                 })?;
-            let reply = command::eval_string(
-                &self.connection,
-                ROTATE_SESSION_SCRIPT,
-                vec![
-                    keys::session(old_session_id.as_str()),
-                    keys::session(new_session_id.as_str()),
-                ],
-                vec![
-                    expected.storage_bytes().to_vec(),
-                    replacement.into_bytes(),
-                    ttl_seconds.to_string().into_bytes(),
-                ],
-            )
-            .await
+            let scoped = self.connection.state_keys(vec![
+                keys::session(old_session_id.as_str()),
+                keys::session(new_session_id.as_str()),
+            ]);
+            let reply = match &self.connection.client {
+                Transport::Remote(client) => {
+                    command::eval_string(
+                        client,
+                        ROTATE_SESSION_SCRIPT,
+                        scoped,
+                        vec![
+                            expected.storage_bytes().to_vec(),
+                            replacement.into_bytes(),
+                            ttl_seconds.to_string().into_bytes(),
+                        ],
+                    )
+                    .await
+                }
+                #[cfg(feature = "embedded")]
+                Transport::Embedded(db) => {
+                    return db
+                        .rotate(
+                            scoped,
+                            expected.storage_bytes().to_vec(),
+                            replacement,
+                            ttl_seconds,
+                        )
+                        .await
+                        .map_err(crate::identity_repository_error);
+                }
+            }
             .map_err(crate::identity_repository_error)?;
             match reply.as_str() {
                 "ok" => Ok(nazo_identity::SessionRotationOutcome::Applied),
@@ -401,13 +448,27 @@ impl nazo_identity::ports::SessionStorePort for SessionStore {
                         "failed to serialize replacement session: {error}"
                     ))
                 })?;
-            let reply = command::eval_string(
-                &self.connection,
-                COMPARE_AND_SET_SESSION_SCRIPT,
-                vec![keys::session(session_id.as_str())],
-                vec![expected.storage_bytes().to_vec(), replacement.into_bytes()],
-            )
-            .await
+            let scoped = self
+                .connection
+                .state_key(keys::session(session_id.as_str()));
+            let reply = match &self.connection.client {
+                Transport::Remote(client) => {
+                    command::eval_string(
+                        client,
+                        COMPARE_AND_SET_SESSION_SCRIPT,
+                        vec![scoped],
+                        vec![expected.storage_bytes().to_vec(), replacement.into_bytes()],
+                    )
+                    .await
+                }
+                #[cfg(feature = "embedded")]
+                Transport::Embedded(db) => {
+                    return db
+                        .replace_session(scoped, expected.storage_bytes().to_vec(), replacement)
+                        .await
+                        .map_err(crate::identity_repository_error);
+                }
+            }
             .map_err(crate::identity_repository_error)?;
             match reply.as_str() {
                 "ok" => Ok(nazo_identity::SessionUpdateOutcome::Applied),

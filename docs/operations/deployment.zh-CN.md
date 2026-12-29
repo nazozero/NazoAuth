@@ -21,20 +21,37 @@ NazoAuth 原生宿主提供两条部署契约：源码开发使用 Compose；独
 - Docker Engine，或兼容 Compose 的容器运行时；
 - Docker Compose v2。
 
-在仓库根目录执行：
+已有 PostgreSQL 18 卷请在启动新版本前先[离线升级](#postgresql-18-到-19)。
+新建单机部署默认使用 PostgreSQL 19 和嵌入式 Nazo-State。已有 Valkey 部署请保留原
+Compose 项目名和凭据，按下文的 Valkey 方式启动。在仓库根目录执行：
 
 ```sh
 export NAZOAUTH_POSTGRES_PASSWORD='请替换为唯一的runtime密码'
 export NAZOAUTH_POSTGRES_LIFECYCLE_PASSWORD='请替换为不同的lifecycle密码'
 export NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY_ID='deployment-signing-root'
 export NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-export NAZOAUTH_VALKEY_PASSWORD='请替换为唯一的Valkey密码'
 export NAZOAUTH_VALKEY_STATE_EPOCH='请替换为新生成的UUIDv7'
 docker compose up -d --build
 docker compose ps
 ```
 
-签名密钥包装根只生成一次，并随数据库保存；重启部署时复用同一包装根。
+签名密钥包装根和状态 epoch 只生成一次，随数据库保存，正常重启和重建容器时保持不变。
+`nazo_state` 卷挂载到 `/var/lib/nazo_oauth/state`，保存 WAL 和检查点。`instance_data`
+卷保存部署 ID。两个卷都要保留，每个嵌入式目录只允许一个服务进程使用。自行使用 Docker
+部署时，请持久化整个 `DATA_DIR` 或分别挂载各数据子目录。如果自定义 `file:` 地址位于
+`DATA_DIR` 之外，还要给该路径单独挂载可写卷。状态目录属主为 `10001:10001`，权限为 `0700`。
+
+**Valkey 部署**沿用原来的 PostgreSQL 配置、签名密钥包装根和状态 epoch。设置原有密码，
+每次执行 Compose 命令时同时指定两个文件：
+
+```sh
+export NAZOAUTH_VALKEY_PASSWORD='请替换为Valkey密码'
+docker compose -f compose.yml -f compose.valkey.yml up -d --build
+```
+
+此配置启动 Valkey 并复用原有的 `valkey_data` 卷。如果设置了密码却未加载覆盖文件，
+初始化会停止，避免误用空库。切换后端不会迁移会话、计数器和防重放记录。多实例应用
+必须共用同一套 [RESP 服务](configuration.md#transient-state)。
 
 启动前必须替换全部占位值。密码会嵌入连接 URL，因此只能使用 RFC 3986
 unreserved 字符（`A-Z`、`a-z`、`0-9`、`-`、`.`、`_`、`~`）。lifecycle
@@ -71,9 +88,9 @@ Compose server 使用非特权容器用户 `10001:10001`；root `runtime-init` �
 必须把 `<NazoAuth实际看到的入口代理CIDR>` 替换为 TLS 终止入口的精确地址。Compose
 路径属于 trusted-proxy 部署，不会挂载 Direct TLS 所需的服务端证书和客户端 CA 文件。
 
-Compose 使用显式提供的凭据启动 PostgreSQL 和 Valkey，通过 lifecycle PostgreSQL
-role 执行迁移，再使用独立的 runtime role 启动服务。迁移启动只依赖 PostgreSQL；
-只有服务端需要等待 Valkey 就绪。保留默认 loopback origin 与端口时，可打开：
+Compose 先准备数据卷并启动 PostgreSQL，通过 lifecycle role 执行迁移，再使用独立的
+runtime role 启动服务。加载 Valkey 覆盖文件后，只有服务端需要等待 Valkey 就绪。
+保留默认 loopback origin 与端口时，可打开：
 
 - `http://127.0.0.1:8000/health`：依赖就绪探针
 - `http://127.0.0.1:8000/live`：进程存活探针
@@ -93,7 +110,7 @@ curl --fail --header 'Host: auth.example.com' http://127.0.0.1:8000/health
 
 首次源码构建需要联网下载 Rust 依赖；后续构建会复用本地容器缓存。
 
-默认配置只用于 loopback 本地体验。PostgreSQL、Valkey 和应用状态（包括签名密钥、头像、
+默认配置只用于 loopback 本地体验。PostgreSQL、短期协议状态和应用状态（包括签名密钥、头像、
 生成的应用秘密、管理员创建 receipt 及 UI release 缓存）均使用命名卷，执行
 `docker compose down` 后仍会保留。除非明确要删除全部本地数据，不要执行
 `docker compose down -v`。
@@ -101,6 +118,55 @@ curl --fail --header 'Host: auth.example.com' http://127.0.0.1:8000/health
 新数据库没有管理员时，正式受管流程通过 `nazoauthctl admin create` 调用目标 runtime
 内的 `nazoauth admin-provision` 一次性命令。凭据只通过 controller 的受保护凭据路径交付；
 授权服务器不提供 HTTP 初始化路由，也不提供后端内嵌初始化页面。
+
+### PostgreSQL 18 到 19
+
+PostgreSQL 19 镜像发现默认卷中的 18 集群时会拒绝初始化。对于标准 Compose 数据库及
+两个预设角色，使用新卷迁移。保留项目名、凭据、签名密钥包装根、状态 epoch 和原有
+短期状态存储。停止其他写入方，验证期间保持流量关闭。
+
+在旧版源码目录中保持 PostgreSQL 18 运行，备份目录应位于构建上下文之外，仅限本人访问。
+保留旧版源码以便回滚。以下命令在同一 POSIX shell 中执行，任一步骤失败立即停止。
+将 `COMPOSE_FILE` 设为当前部署使用的文件列表，按原顺序用冒号分隔。
+
+```sh
+set -eu
+umask 077
+export COMPOSE_FILE="${COMPOSE_FILE:-compose.yml}"
+backup=$(mktemp -d "$HOME/nazo-pg18.XXXXXXXX")
+check_data() {
+  docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U nazoauth_lifecycle -d oauth \
+    -c 'SELECT version FROM __diesel_schema_migrations ORDER BY version;
+        SELECT id, slug, status FROM tenants ORDER BY id;
+        SELECT count(*) FROM users;'
+}
+docker compose stop server
+check_data >"$backup/before"
+docker compose exec -T postgres pg_dump -Fc -U nazoauth_lifecycle -d oauth >"$backup/oauth.dump"
+docker compose down
+```
+
+切换到新版源码，仅启动 PostgreSQL，先初始化两个预设角色，避免应用迁移与恢复同时进行。
+已有 Valkey 部署请在这一步前设置 `COMPOSE_FILE=compose.yml:compose.valkey.yml`。
+
+```sh
+export NAZOAUTH_POSTGRES_VOLUME="nazo-pg19-$(openssl rand -hex 12)"
+docker volume create "$NAZOAUTH_POSTGRES_VOLUME"
+export COMPOSE_FILE="$COMPOSE_FILE:compose.postgres-volume.yml"
+docker compose up -d --build --wait postgres
+docker compose exec -T postgres pg_restore --single-transaction -U nazoauth_lifecycle -d oauth <"$backup/oauth.dump"
+check_data >"$backup/after"
+cmp "$backup/before" "$backup/after"
+```
+
+另外核对项目关键记录。将 `NAZOAUTH_POSTGRES_VOLUME` 和 `COMPOSE_FILE` 的实际值保存到
+原部署配置，后续每次调用都要沿用。显式指定 `-f` 时，最后加上
+`-f compose.postgres-volume.yml`。外部卷必须已存在。执行
+`docker compose up -d --build` 并验证 `/health` 后再恢复流量。按数据库数据的保护要求保管备份。
+
+在产生新写入前回滚，先执行 `docker compose down`，再切回旧版源码及原 Compose 环境和文件，
+执行 `docker compose up -d --build` 重新使用保留的 18 卷并核对数据。恢复写入后直接切回
+会丢失新变更，应按[协调恢复流程](ha-operations.md#state-epoch-and-restore-boundary)操作。
 
 ## 独立 Direct TLS
 
@@ -253,10 +319,10 @@ snapshot 恢复。完整边界见[一键安装与升级](one-click-update.zh-CN.
 
 仓库内置的是单节点拓扑。用于生产前还需要：
 
-- 备份 Compose 数据库、Valkey 状态和生成的应用秘密；
-- 在适当的秘密管理系统中保存显式配置的 PostgreSQL 与 Valkey 凭据；
+- 备份 PostgreSQL、短期协议状态、部署身份和生成的应用秘密；
+- 在适当的秘密管理系统中保存 PostgreSQL 凭据以及启用 Valkey 时使用的凭据；
 - 建立可验证的备份和恢复流程；
-- 监控 PostgreSQL、Valkey、磁盘空间和 `/health`；仅用 `/live` 判断是否应重启进程；
+- 监控 PostgreSQL、当前短期状态后端、磁盘空间和 `/health`；仅用 `/live` 判断是否应重启进程；
 - 将加密 keyset 放在持久存储上，独立保护包装根，并保留配置的头像对象；
 - 需要 HA 时改用外部 PostgreSQL/Valkey 或编排平台；
 - 对精确提交执行

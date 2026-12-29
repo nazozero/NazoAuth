@@ -4,7 +4,7 @@
   <p>
     <a href="https://github.com/nazozero/NazoAuth/actions/workflows/code-quality.yml"><img src="https://github.com/nazozero/NazoAuth/actions/workflows/code-quality.yml/badge.svg?branch=main" alt="Code quality"></a>
     <a href="https://github.com/nazozero/NazoAuth/releases"><img src="https://img.shields.io/github/v/release/nazozero/NazoAuth?label=release" alt="Latest release"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2563eb" alt="AGPL-3.0-or-later"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563eb" alt="Apache-2.0"></a>
   </p>
   <p>
     <a href="docs/operations/one-click-update.md">Deploy</a> ·
@@ -80,8 +80,13 @@ grants, unsigned Request Objects, and CIBA push are not supported.
 
 Use [NazoAuthCtl](https://github.com/nazozero/NazoAuthCtl) to install and operate a
 release on a local or SSH host. Choose Docker, Podman, or a host binary. The
-current distribution uses the PostgreSQL and Valkey adapters. Prepare a public
+managed installation uses the PostgreSQL and Valkey adapters. Prepare a public
 HTTPS issuer, PostgreSQL with separate runtime and lifecycle roles, and Valkey.
+
+For single-server development, [Compose](docs/operations/deployment.md#source-tree-development-sandbox)
+uses PostgreSQL and embedded Nazo-State by default. Its named volume survives
+container replacement. Existing Valkey deployments should use `compose.valkey.yml`
+alongside `compose.yml` to keep their state.
 
 For a WASM deployment with Cloudflare D1, see the
 [Cloudflare Workers adapter](docs/operations/cloudflare-workers.md) and its
@@ -175,12 +180,12 @@ mechanics.
 flowchart TB
     Core["Protocol and identity cores"] --> Ports["Persistence and state interfaces"]
     PG["PostgreSQL adapter"] -. persistence .-> Ports
-    VK["Valkey adapter"] -. transient state .-> Ports
+    KV["Nazo-State / RESP adapter"] -. transient state .-> Ports
 ~~~
 
-PostgreSQL and Valkey are the currently implemented adapters, not requirements
-of the core architecture. The composition root selects them; the protocol and
-business crates do not depend on their drivers. Avatar storage has separate
+The native server binds PostgreSQL and, by default, embedded Nazo-State.
+Set `VALKEY_URL` to use a shared standalone RESP service. The protocol and
+business crates do not depend on either driver. Avatar storage has separate
 local and S3-compatible adapters.
 
 Tenant selection happens before request handlers run. Each active tenant has
@@ -221,7 +226,9 @@ Report vulnerabilities through [SECURITY.md](SECURITY.md). Pull requests for
 code, tests, and documentation are welcome without a CLA; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Licensed under [AGPL-3.0-or-later](LICENSE), which permits commercial use,
-including paid distribution and services, when its conditions are met.
-[Separate commercial terms](COMMERCIAL-LICENSE.md) require a written agreement
-and are limited to material for which the licensors have the necessary rights.
+Licensed under the [Apache License 2.0](LICENSE). Commercial use, proprietary
+modifications and redistribution are permitted under its terms. Preserve
+applicable copyright and attribution notices; see [NOTICE](NOTICE).
+The [trademark policy](TRADEMARK.md) addresses use of the project's name and
+logo without restricting software use or requiring visible branding.
+Earlier releases retain their original license terms.
