@@ -43,15 +43,7 @@ struct UnusedAvatarObjectStoreLauncher;
 
 impl TransientStateLauncher for UnusedTransientStateLauncher {
     fn server_config_extension(&self) -> crate::config::ServerConfigExtension {
-        crate::config::ServerConfigExtension::new(
-            "VALKEY_URL: \"redis://127.0.0.1:6379/0\"\n".to_owned(),
-            vec![
-                "VALKEY_COMMAND_TIMEOUT_MS",
-                "VALKEY_STATE_EPOCH",
-                "VALKEY_URL",
-            ],
-            "VALKEY_STATE_EPOCH",
-        )
+        crate::launchers::valkey::RespTransientStateLauncher.server_config_extension()
     }
 
     fn server_bindings<'a>(

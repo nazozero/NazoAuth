@@ -1,14 +1,15 @@
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::connection::Transport;
+use crate::{Error, RespConnection, command, keys};
 use nazo_identity::TenantId;
 use serde_json::Value;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredEmailVerificationCode<S> {
-    owner: S,
-    password_hash: S,
+pub(crate) struct StoredEmailVerificationCode<S> {
+    pub(crate) owner: S,
+    pub(crate) password_hash: S,
     #[serde(default)]
-    attempts: u64,
+    pub(crate) attempts: u64,
 }
 
 const STORE_OWNED_EMAIL_CODE: &str = r#"
@@ -65,10 +66,10 @@ return raw
 
 #[derive(Clone, Debug)]
 pub struct AuthenticationStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 impl AuthenticationStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -117,18 +118,26 @@ impl AuthenticationStore {
             attempts: 0,
         })
         .map_err(|_| Error::protocol("failed to serialize owned email verification code"))?;
-        match command::eval_string(
-            &self.connection,
-            STORE_OWNED_EMAIL_CODE,
-            vec![
-                keys::email_send(tenant_id, email),
-                keys::email_code(tenant_id, email),
-            ],
-            vec![owner.to_owned(), raw, ttl.min(i64::MAX as u64).to_string()],
-        )
-        .await?
-        .as_str()
-        {
+        let scoped = self.connection.state_keys(vec![
+            keys::email_send(tenant_id, email),
+            keys::email_code(tenant_id, email),
+        ]);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    STORE_OWNED_EMAIL_CODE,
+                    scoped,
+                    vec![owner.to_owned(), raw, ttl.min(i64::MAX as u64).to_string()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db.store_email(scoped, owner.to_owned(), raw, ttl).await;
+            }
+        }?;
+        match reply.as_str() {
             "stored" => Ok(true),
             "missing_or_changed" => Ok(false),
             _ => Err(Error::unexpected("unexpected owned email-code store reply")),
@@ -154,15 +163,23 @@ impl AuthenticationStore {
         email: &str,
         owner: &str,
     ) -> Result<(), Error> {
-        match command::eval_string(
-            &self.connection,
-            DELETE_OWNED_EMAIL_CODE,
-            vec![keys::email_code(tenant_id, email)],
-            vec![owner.to_owned()],
-        )
-        .await?
-        .as_str()
-        {
+        let scoped = self
+            .connection
+            .state_key(keys::email_code(tenant_id, email));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    DELETE_OWNED_EMAIL_CODE,
+                    vec![scoped],
+                    vec![owner.to_owned()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.delete_email(scoped, owner.to_owned()).await,
+        }?;
+        match reply.as_str() {
             "deleted" | "missing" | "changed" => Ok(()),
             _ => Err(Error::unexpected(
                 "unexpected owned email-code cleanup reply",
@@ -246,15 +263,25 @@ impl AuthenticationStore {
         key: String,
         expected_browser_binding_hash: &str,
     ) -> Result<Option<T>, Error> {
-        // One namespaced EVAL owns comparison and consumption. Nonowners never
+        // Comparison and consumption share one atomic operation. Nonowners never
         // refresh or delete the initiating browser's state.
-        let raw = command::eval_string(
-            &self.connection,
-            TAKE_BOUND_FEDERATION_STATE,
-            vec![key],
-            vec![expected_browser_binding_hash.to_owned()],
-        )
-        .await?;
+        let scoped = self.connection.state_key(key);
+        let raw = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    TAKE_BOUND_FEDERATION_STATE,
+                    vec![scoped],
+                    vec![expected_browser_binding_hash.to_owned()],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                db.take_bound(scoped, expected_browser_binding_hash.to_owned())
+                    .await
+            }
+        }?;
         if raw.is_empty() {
             return Ok(None);
         }
@@ -345,23 +372,40 @@ impl nazo_identity::ports::EmailVerificationStorePort for AuthenticationStore {
         Option<nazo_identity::ports::EmailVerificationRecord>,
     > {
         Box::pin(async move {
-            let raw = command::eval_string(
-                &self.connection,
-                RESERVE_EMAIL_CODE_ATTEMPT,
-                vec![keys::email_code(tenant_id, email)],
-                vec![max_attempts.to_string()],
-            )
-            .await
-            .map_err(crate::identity_repository_error)?;
-            if raw.is_empty() {
-                return Ok(None);
-            }
-            let stored: StoredEmailVerificationCode<String> =
-                serde_json::from_str(&raw).map_err(|_| {
-                    nazo_identity::ports::RepositoryError::Consistency(
-                        "malformed owned email verification code".into(),
+            let key = self
+                .connection
+                .state_key(keys::email_code(tenant_id, email));
+            let stored: StoredEmailVerificationCode<String> = match &self.connection.client {
+                Transport::Remote(client) => {
+                    let raw = command::eval_string(
+                        client,
+                        RESERVE_EMAIL_CODE_ATTEMPT,
+                        vec![key],
+                        vec![max_attempts.to_string()],
                     )
-                })?;
+                    .await
+                    .map_err(crate::identity_repository_error)?;
+                    if raw.is_empty() {
+                        return Ok(None);
+                    }
+                    serde_json::from_str(&raw).map_err(|_| {
+                        nazo_identity::ports::RepositoryError::Consistency(
+                            "malformed owned email verification code".into(),
+                        )
+                    })?
+                }
+                #[cfg(feature = "embedded")]
+                Transport::Embedded(db) => {
+                    let Some(value) = db
+                        .reserve_attempt(key, max_attempts)
+                        .await
+                        .map_err(crate::identity_repository_error)?
+                    else {
+                        return Ok(None);
+                    };
+                    value
+                }
+            };
             // The challenge identity excludes its mutable attempt count.
             let opaque_version = serde_json::to_string(&(&stored.owner, &stored.password_hash))
                 .map_err(|_| {
@@ -388,13 +432,27 @@ impl nazo_identity::ports::EmailVerificationStorePort for AuthenticationStore {
     ) -> nazo_identity::ports::RepositoryFuture<'a, nazo_identity::ports::EmailVerificationConsume>
     {
         Box::pin(async move {
-            let result = command::eval_string(
-                &self.connection,
-                CONSUME_EMAIL_CODE,
-                vec![keys::email_code(tenant_id, email)],
-                vec![expected_version.to_owned()],
-            )
-            .await
+            let scoped = self
+                .connection
+                .state_key(keys::email_code(tenant_id, email));
+            let result = match &self.connection.client {
+                Transport::Remote(client) => {
+                    command::eval_string(
+                        client,
+                        CONSUME_EMAIL_CODE,
+                        vec![scoped],
+                        vec![expected_version.to_owned()],
+                    )
+                    .await
+                }
+                #[cfg(feature = "embedded")]
+                Transport::Embedded(db) => {
+                    return db
+                        .consume_email(scoped, expected_version.to_owned())
+                        .await
+                        .map_err(crate::identity_repository_error);
+                }
+            }
             .map_err(crate::identity_repository_error)?;
             match result.as_str() {
                 "deleted" => Ok(nazo_identity::ports::EmailVerificationConsume::Consumed),

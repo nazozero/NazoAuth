@@ -7,10 +7,10 @@ use nazo_auth::{
 
 use crate::{
     AuthorizationPreparationWrite, AuthorizationStore, Error, ErrorKind, RateDimension,
-    RateLimitStore, ReplayStore, ValkeyConnection,
+    RateLimitStore, ReplayStore, RespConnection,
 };
 
-/// Valkey mechanisms required by an authorization flow, grouped at the
+/// RESP mechanisms required by an authorization flow, grouped at the
 /// infrastructure boundary rather than in the HTTP layer.
 #[derive(Clone, Debug)]
 pub struct AuthorizationStateAdapter {
@@ -21,7 +21,7 @@ pub struct AuthorizationStateAdapter {
 
 impl AuthorizationStateAdapter {
     #[must_use]
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             authorization: AuthorizationStore::new(connection),
             replay: ReplayStore::new(connection),

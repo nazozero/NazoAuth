@@ -299,9 +299,12 @@ async fn ciba_decision_atomically_schedules_and_terminally_acks_ping_delivery() 
     let Some((connection, inspector)) = setup().await else {
         return;
     };
+    ping_delivery_contract(connection, server_time(&inspector).await).await;
+}
+
+async fn schedule_ping(store: &CibaStore, now: i64) -> String {
     let auth_req_id = format!("ciba-ping-{}", uuid::Uuid::now_v7());
     let user_id = uuid::Uuid::from_u128(7);
-    let now = server_time(&inspector).await;
     let state = CibaRequestState {
         client_id: "ping-client".to_owned(),
         user_id,
@@ -325,7 +328,6 @@ async fn ciba_decision_atomically_schedules_and_terminally_acks_ping_delivery() 
             next_attempt_at: None,
         }),
     };
-    let store = CibaStore::new(&connection);
     let generated_auth_req_id = auth_req_id.clone();
     assert_eq!(
         CibaService::new(store.clone())
@@ -345,9 +347,19 @@ async fn ciba_decision_atomically_schedules_and_terminally_acks_ping_delivery() 
         .await
         .unwrap();
 
-    let batch = store.claim_due_ping(now, now + 15, 10).await.unwrap();
-    assert_eq!(batch.scanned, 1);
-    let deliveries = batch.deliveries;
+    auth_req_id
+}
+
+async fn ping_delivery_contract(connection: ValkeyConnection, now: i64) {
+    let store = CibaStore::new(&connection);
+    let auth_req_id = schedule_ping(&store, now).await;
+    let claims =
+        futures_util::future::join_all((0..2).map(|_| store.claim_due_ping(now, now + 15, 10)))
+            .await;
+    let deliveries: Vec<_> = claims
+        .into_iter()
+        .flat_map(|batch| batch.unwrap().deliveries)
+        .collect();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].auth_req_id, auth_req_id);
     assert_eq!(deliveries[0].attempts, 1);
@@ -694,6 +706,10 @@ async fn concurrent_device_polls_atomically_accumulate_slow_down() {
         return;
     };
     let now = Timestamp::new(server_time(&inspector).await, 0).unwrap();
+    poll_race(connection, now).await;
+}
+
+async fn poll_race(connection: ValkeyConnection, now: Timestamp) {
     let device_code = format!("device-poll-{}", uuid::Uuid::now_v7());
     let user_code = format!("POLL-{}", uuid::Uuid::now_v7());
     let mut state = pending_device(now);
@@ -743,6 +759,10 @@ async fn approved_device_code_remains_retryable_for_owner_claim() {
         return;
     };
     let now = Timestamp::new(server_time(&inspector).await, 0).unwrap();
+    approved_device(connection, now).await;
+}
+
+async fn approved_device(connection: ValkeyConnection, now: Timestamp) {
     let device_code = format!("device-consume-{}", uuid::Uuid::now_v7());
     let user_code = format!("CONSUME-{}", uuid::Uuid::now_v7());
     let payload = match pending_device(now) {
@@ -792,6 +812,10 @@ async fn concurrent_device_denials_commit_one_terminal_result() {
         return;
     };
     let now = Timestamp::new(server_time(&inspector).await, 0).unwrap();
+    denial_race(connection, now).await;
+}
+
+async fn denial_race(connection: ValkeyConnection, now: Timestamp) {
     let device_code = format!("device-decision-{}", uuid::Uuid::now_v7());
     let user_code = format!("DECISION-{}", uuid::Uuid::now_v7());
     let state = pending_device(now);
@@ -1197,4 +1221,86 @@ async fn protocol_ciba_deadline_delete_rejects_elapsed_authority_without_mutatio
         CibaAtomicResult::Applied
     );
     assert!(store.load(&id).await.unwrap().is_none());
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_ciba_device_contract() {
+    let (_dir, conn) = support::embedded().await;
+    let now = Timestamp::new(Timestamp::now().as_second(), 0).unwrap();
+    ping_delivery_contract(conn.clone(), now.as_second()).await;
+    poll_race(conn.clone(), now).await;
+    approved_device(conn.clone(), now).await;
+    denial_race(conn, now).await;
+}
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_ping_lease_and_attempt_survive_reopen() {
+    let path = tempfile::tempdir().unwrap();
+    let epoch = uuid::Uuid::now_v7();
+    let tenant = nazo_identity::TenantId::new(uuid::Uuid::now_v7()).unwrap();
+    let open = || async {
+        let client =
+            nazo_valkey::RespClient::open_embedded(&path, Duration::from_secs(5), "test", epoch)
+                .await
+                .unwrap();
+        CibaStore::new(&client.for_tenant(tenant))
+    };
+    let now = Timestamp::now().as_second();
+    let store = open().await;
+    let id = schedule_ping(&store, now).await;
+    let first = store
+        .claim_due_ping(now, now + 15, 1)
+        .await
+        .unwrap()
+        .deliveries
+        .pop()
+        .unwrap();
+    drop(store);
+    let store = open().await;
+    assert!(
+        store
+            .claim_due_ping(now + 14, now + 29, 1)
+            .await
+            .unwrap()
+            .deliveries
+            .is_empty()
+    );
+    let retry = store
+        .claim_due_ping(now + 15, now + 30, 1)
+        .await
+        .unwrap()
+        .deliveries
+        .pop()
+        .unwrap();
+    assert_eq!(retry.auth_req_id, id);
+    assert_eq!(retry.attempts, 2);
+    assert_eq!(
+        store
+            .finish_ping(&first, CibaPingFinishOutcome::Delivered)
+            .await
+            .unwrap(),
+        CibaPingFinishResult::Conflict
+    );
+    assert_eq!(
+        store
+            .finish_ping(&retry, CibaPingFinishOutcome::Delivered)
+            .await
+            .unwrap(),
+        CibaPingFinishResult::Applied
+    );
+    drop(store);
+    assert_eq!(
+        open()
+            .await
+            .claim_due_ping(now + 30, now + 45, 1)
+            .await
+            .unwrap()
+            .scanned,
+        0
+    );
 }
