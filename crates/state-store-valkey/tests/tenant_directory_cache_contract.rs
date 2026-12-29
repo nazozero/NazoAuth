@@ -97,3 +97,23 @@ async fn authoritative_snapshot_repairs_even_a_higher_revision_cache() {
 
     assert_eq!(raw.del::<i64, _>(&physical_key).await.unwrap(), 1);
 }
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_directory_publishes_only_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = nazo_valkey::RespClient::open_embedded(
+        dir.path(),
+        Duration::from_secs(5),
+        "test",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let cache = TenantDirectoryCache::new(&client);
+    assert!(cache.load().await.unwrap().is_none());
+    assert!(cache.publish_authoritative(&snapshot(2)).await.unwrap());
+    assert!(!cache.publish_authoritative(&snapshot(2)).await.unwrap());
+    assert!(cache.publish_authoritative(&snapshot(1)).await.unwrap());
+    assert_eq!(*cache.load().await.unwrap().unwrap(), snapshot(1));
+}

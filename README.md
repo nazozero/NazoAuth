@@ -80,8 +80,13 @@ grants, unsigned Request Objects, and CIBA push are not supported.
 
 Use [NazoAuthCtl](https://github.com/nazozero/NazoAuthCtl) to install and operate a
 release on a local or SSH host. Choose Docker, Podman, or a host binary. The
-current distribution uses the PostgreSQL and Valkey adapters. Prepare a public
+managed installation uses the PostgreSQL and Valkey adapters. Prepare a public
 HTTPS issuer, PostgreSQL with separate runtime and lifecycle roles, and Valkey.
+
+For single-server development, [Compose](docs/operations/deployment.md#source-tree-development-sandbox)
+uses PostgreSQL and embedded Nazo-State by default. Its named volume survives
+container replacement. Existing Valkey deployments should use `compose.valkey.yml`
+alongside `compose.yml` to keep their state.
 
 For a WASM deployment with Cloudflare D1, see the
 [Cloudflare Workers adapter](docs/operations/cloudflare-workers.md) and its
@@ -175,12 +180,12 @@ mechanics.
 flowchart TB
     Core["Protocol and identity cores"] --> Ports["Persistence and state interfaces"]
     PG["PostgreSQL adapter"] -. persistence .-> Ports
-    VK["Valkey adapter"] -. transient state .-> Ports
+    KV["Nazo-State / RESP adapter"] -. transient state .-> Ports
 ~~~
 
-PostgreSQL and Valkey are the currently implemented adapters, not requirements
-of the core architecture. The composition root selects them; the protocol and
-business crates do not depend on their drivers. Avatar storage has separate
+The native server binds PostgreSQL and, by default, embedded Nazo-State.
+Set `VALKEY_URL` to use a shared standalone RESP service. The protocol and
+business crates do not depend on either driver. Avatar storage has separate
 local and S3-compatible adapters.
 
 Tenant selection happens before request handlers run. Each active tenant has

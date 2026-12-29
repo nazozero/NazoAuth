@@ -43,7 +43,6 @@ TRANSPORT_MODE: "trusted-proxy"
 TRUSTED_PROXY_CIDRS: "127.0.0.1/32"
 MTLS_CERTIFICATE_SOURCE: "disabled"
 DATABASE_URL: "postgresql://nazo_oauth:<password>@postgres:5432/oauth"
-VALKEY_URL: "redis://valkey:6379/0"
 VALKEY_STATE_EPOCH: "<fresh UUIDv7 for this deployment>"
 SIGNING_KEY_ENCRYPTION_KEY_ID: "deployment-signing-root"
 SIGNING_KEY_ENCRYPTION_KEY_FILE: "/run/secrets/signing-key-encryption-key"
@@ -74,7 +73,8 @@ avatar directory = DATA_DIR + "/tenants/{tenant_uuid}/avatars"
 | `TRANSPORT_MODE` | implicit only for loopback HTTP | `loopback-http`, `direct-tls`, or `trusted-proxy`; required for non-loopback issuers. This is a process transport boundary, not a tenant selector. |
 | `DATABASE_URL` | `postgresql://postgres:postgres@127.0.0.1:5432/oauth` | PostgreSQL connection string for the current `nazoauth` launcher |
 | `DATABASE_MAX_CONNECTIONS` | `auto` | At startup, use twice the logical CPUs available to the NazoAuth process (4 CPUs give 8 connections). If CPU detection fails, the limit is 2. A positive integer sets the exact per-process pool limit. For a separately sized or shared PostgreSQL server, set an explicit limit from its available capacity and the number of application instances. Existing numeric settings continue to apply. |
-| `VALKEY_URL` | `redis://127.0.0.1:6379/0` | Valkey connection string; startup rejects an unmarked nonempty database rather than adopting historical keys |
+| `VALKEY_URL` | embedded at `DATA_DIR/state` | Omit for a single native server. Set an absolute local `file:` URL for another directory or a standalone RESP URL for shared state. |
+| `VALKEY_COMMAND_TIMEOUT_MS` | `1000` | Positive timeout for remote commands and embedded writes. A timeout does not prove the write was cancelled. |
 | `VALKEY_STATE_EPOCH` | none (required UUIDv7) | Deployment state boundary. Every transient business key is physically namespaced as `nazo:state:v1:<deployment>:<epoch>:`. Set a fresh UUIDv7 before a restored candidate starts; never reuse a prior epoch. |
 | `DATA_DIR` | `runtime` | Base directory for persistent local files |
 | `UI_ENABLED` | `true` | Host the default or custom static UI under `/ui/`; set false for API-only or external UI hosting |
@@ -98,7 +98,6 @@ avatar directory = DATA_DIR + "/tenants/{tenant_uuid}/avatars"
 | `PENDING_MFA_SESSION_TTL_SECONDS` | `600` | Pending MFA session lifetime; must be shorter than the full session lifetime. |
 | `MFA_TOTP_ENCRYPTION_KEY` / `MFA_TOTP_ENCRYPTION_KEY_ID` | generated under `DATA_DIR/secrets` | Current 32-byte base64url key and derived version id for TOTP seed envelope encryption. Prefer `MFA_TOTP_ENCRYPTION_KEY_FILE` when importing a controlled existing key. |
 | `MFA_TOTP_PREVIOUS_ENCRYPTION_KEY` / `MFA_TOTP_PREVIOUS_ENCRYPTION_KEY_ID` | unset | Optional prior key during a controlled key transition. The PostgreSQL adapter checks retained key references before activation; bounded background maintenance re-wraps old envelopes. |
-
 | `OPENID4VC_REVOCATION_POLICY` | `disabled` | `disabled`, `optional`, or `required`. The VP verifier requires `required`. Certificate, trust-anchor, and revocation facts are read from the managed shared signing-key generation, so certificate checks require no network or file I/O. Individual credential status lists are fetched over bounded HTTPS separately. |
 | `OPENID4VC_MDOC_ISSUING_COUNTRY` | unset | Required only when local keyctl generates a certificate for an enabled `mso_mdoc` configuration. Two uppercase ASCII letters, and the generated DS/IACA Subject `C` uses this value. It is not required for externally issued certificate chains. |
 | `SECURITY_AUDIT_REQUIRE_LEAST_PRIVILEGE` | `true` | Reject startup and high-impact administration when the server role is a superuser, can assume a ledger owner/privileged role, has direct ledger table capabilities, or lacks the writer function grants. |
@@ -117,6 +116,43 @@ the operating system trust store; bundled WebPKI roots are used only when the
 platform store is empty. This path does not load `libpq` or the system OpenSSL
 ABI. Use `sslmode=require` for remote or untrusted networks and
 `sslmode=disable` only for a separately protected local/private transport.
+
+### Transient state
+
+With `VALKEY_URL` omitted, the native server opens `DATA_DIR/state` exclusively.
+To select a different directory, set `VALKEY_URL: "file:///var/lib/nazo_oauth/state"`.
+Keep the local directory private to the service account. On Unix the adapter
+creates new directories with mode `0700` and preserves existing permissions.
+[Compose](deployment.md#source-tree-development-sandbox) mounts the named
+volume `nazo_state` there. The adapter reads directly from
+the Nazo-State core and runs native WriteStore transactions on Tokio's blocking
+pool. A successful write means the OS accepted the complete WAL frame. An
+application crash leaves that write recoverable on the same healthy host and
+volume. A timed-out write may already have committed. Do not retry it blindly.
+
+The adapter syncs a dirty WAL about once a second. Slow I/O or a checkpoint
+can extend this interval. Host failure or power loss can roll back acknowledged
+writes, including replay markers and session invalidations. If that loss is
+unacceptable, use a remote backend that synchronizes before acknowledgement.
+After suspected state loss, stop traffic and follow the
+[restore procedure](ha-operations.md#state-epoch-and-restore-boundary).
+The adapter sweeps expired keys and checkpoints every minute. A stopped
+maintenance task fails readiness.
+
+**Upgrades and multiple instances.** If you relied on the former implicit
+loopback endpoint, set `VALKEY_URL: "redis://127.0.0.1:6379/0"` before upgrading.
+Existing explicit RESP URLs keep their meaning. Replicas must share a single
+remote endpoint. The server never falls back to a different store on failure.
+Keep the deployment ID, state epoch and directory or endpoint stable across
+ordinary restarts. An empty directory starts a new state history. Switching
+backends does not migrate sessions, counters or replay markers.
+
+For remote state, use standalone RESP with Lua EVAL, cjson, TIME, GETDEL,
+absolute expiry including PEXPIRETIME and sorted sets including ZRANGEBYSCORE
+and ZSCORE. Enable Lua when running Nazo-State as a service. Multi-key
+transitions require a standalone endpoint. A remote-only build
+(`cargo build --release -p nazo-server --no-default-features`) defaults to
+`redis://127.0.0.1:6379/0` and rejects local file URLs.
 
 ## Secret file inputs
 
@@ -228,7 +264,7 @@ prove the original holder before those recorded credentials may be revoked.
 The identity alone, missing payload, or a cache-only consumed marker grants no
 revocation authority.
 
-Valkey bounds Pending/Consuming/Failed entries by the grant deadline; PostgreSQL
+The state backend bounds Pending/Consuming/Failed entries by the grant deadline. PostgreSQL
 fences repeated issuance even after cache loss or a hidden commit ACK. Receipt
 retention follows the access-token acceptance window and grant deadline,
 independently of the refresh-family lifetime.
@@ -292,7 +328,7 @@ ECDSA P-256 SHA-256. Private JWK material, ambiguous keys, unsupported curves,
 or algorithm/key mismatches fail closed.
 
 Operators own client-key provisioning and revocation, clock synchronization,
-Valkey availability for atomic replay consumption, server signing-key custody,
+State backend availability for atomic replay consumption, server signing-key custody,
 and signed-message evidence retention. A replay-store or response-signing
 failure returns a signed error when possible and never falls back to an
 unsigned success. See the [experimental resource contract](../protocol/fapi-http-signatures.md).
@@ -506,7 +542,7 @@ outbound network requirements, account linking and logout scope.
 Security-state lifetimes and cooldowns must be positive. Startup rejects zero
 or negative values for session, authorization-code, access-token, ID-token,
 refresh-token, PAR, client-delivery, and email-code lifetimes because those
-settings back Valkey `EX` keys, database expiry timestamps, or abuse-control
+settings back expiring state keys, database expiry timestamps, or abuse-control
 windows.
 
 OTLP HTTP trace, metric and log exporters make one send attempt per export;
@@ -537,7 +573,7 @@ traffic on every old instance before cutover. Do not mix old and new consumers.
 Wait more than the old configured `FAPI_HTTP_SIGNATURE_MAX_AGE_SECONDS` plus
 5 seconds of future skew after the last old admission, then start all consumers
 on the new namespace. The configured maximum age is bounded to 1–300 seconds;
-more than 305 seconds covers every supported setting. Preserve Valkey state.
+more than 305 seconds covers every supported setting. Preserve transient state.
 This coordinated transition avoids a dual namespace authority in steady state;
 it does not make a rolling mixed-version deployment replay-safe.
 

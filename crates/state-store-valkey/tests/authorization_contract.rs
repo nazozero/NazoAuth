@@ -483,6 +483,10 @@ async fn authorization_code_transition_preserves_approved_json() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    payload_round_trip(store).await;
+}
+
+async fn payload_round_trip(store: AuthorizationStore) {
     let code_hash = uuid::Uuid::now_v7().to_string();
     let mut payload = code_payload(&code_hash);
     payload.authorization_details = json!([{
@@ -525,6 +529,10 @@ async fn concurrent_authorization_code_begin_has_one_consuming_winner() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    code_race(store).await;
+}
+
+async fn code_race(store: AuthorizationStore) {
     let code_hash = uuid::Uuid::now_v7().to_string();
     let pending = AuthorizationCodeState::Pending {
         payload: code_payload(&code_hash),
@@ -560,6 +568,10 @@ async fn concurrent_reauthentication_nonce_consumption_has_exactly_one_winner() 
     let Some((store, _)) = setup().await else {
         return;
     };
+    nonce_race(store).await;
+}
+
+async fn nonce_race(store: AuthorizationStore) {
     let nonce = uuid::Uuid::now_v7().to_string();
     store.store_reauth_nonce(&nonce, 1_000, 30).await.unwrap();
 
@@ -654,6 +666,10 @@ async fn concurrent_consent_cleanup_has_exactly_one_winner() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    cleanup_race(store).await;
+}
+
+async fn cleanup_race(store: AuthorizationStore) {
     let request_id = uuid::Uuid::now_v7().to_string();
     let observed = consent_payload(&request_id, uuid::Uuid::from_u128(1));
     assert_eq!(
@@ -953,6 +969,10 @@ async fn concurrent_preparation_writes_have_one_initial_winner() {
     let Some((store, _)) = setup().await else {
         return;
     };
+    preparation_race(store).await;
+}
+
+async fn preparation_race(store: AuthorizationStore) {
     let request_id = uuid::Uuid::now_v7().to_string();
     let consent_a = consent_payload(&request_id, uuid::Uuid::from_u128(1));
     let consent_b = consent_payload(&request_id, uuid::Uuid::from_u128(2));
@@ -1383,4 +1403,74 @@ async fn abandoned_preparation_expires_without_an_application_cleanup_worker() {
     assert_eq!(inspector.pttl::<i64, _>(&consent_key).await.unwrap(), -2);
     assert_eq!(inspector.pttl::<i64, _>(&par_key).await.unwrap(), -2);
     assert!(store.load_par(&live_uri).await.unwrap().is_some());
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_authorization_contract() {
+    let (_dir, conn) = support::embedded().await;
+    payload_round_trip(AuthorizationStore::new(&conn)).await;
+    code_race(AuthorizationStore::new(&conn)).await;
+    nonce_race(AuthorizationStore::new(&conn)).await;
+    cleanup_race(AuthorizationStore::new(&conn)).await;
+    preparation_race(AuthorizationStore::new(&conn)).await;
+
+    let store = AuthorizationStore::new(&conn);
+    let pending = AuthorizationCodeState::Pending {
+        payload: code_payload("terminal"),
+    };
+    store
+        .store_authorization_code_hash("terminal", &pending, 60)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .mark_authorization_code("terminal", &AuthorizationCodeState::Consumed, 60)
+            .await
+            .unwrap(),
+        AuthorizationCodeTransitionResult::Pending
+    );
+    assert!(matches!(
+        store
+            .begin_authorization_code("terminal", Timestamp::now())
+            .await
+            .unwrap(),
+        AuthorizationCodeBeginResult::Consuming(_)
+    ));
+    assert_eq!(
+        store
+            .mark_authorization_code("terminal", &AuthorizationCodeState::Consumed, 60)
+            .await
+            .unwrap(),
+        AuthorizationCodeTransitionResult::Applied
+    );
+    assert!(matches!(
+        store
+            .begin_authorization_code("terminal", Timestamp::now())
+            .await
+            .unwrap(),
+        AuthorizationCodeBeginResult::Consumed(AuthorizationCodeState::Consumed)
+    ));
+    let consent = consent_payload("id", uuid::Uuid::now_v7());
+    assert_eq!(
+        store.store_consent("id", &consent, 30).await.unwrap(),
+        AuthorizationPreparationWrite::Stored
+    );
+    assert_eq!(
+        store.store_par("uri", &par_payload(), 30).await.unwrap(),
+        AuthorizationPreparationWrite::Stored
+    );
+    let snapshot = store.load_consent_snapshot("id").await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .discard_decision_material("id", &snapshot.version, Some(("uri", "stale")))
+            .await
+            .unwrap(),
+        DecisionMaterialDiscardOutcome::ParMissingOrChanged
+    );
+    assert!(store.load_consent("id").await.unwrap().is_none());
+    assert!(store.load_par("uri").await.unwrap().is_some());
 }
