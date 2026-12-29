@@ -108,12 +108,12 @@ async fn ui_file_path<B: actix_web::body::MessageBody>(
         .map_or(0, |application| {
             application.mount().path().trim_end_matches('/').len()
         });
-    let consumed = u16::try_from(prefix_len + "/ui".len())
-        .map_err(|_| actix_web::error::ErrorBadRequest("UI mount path is too long"))?;
     // Only the host's static-file route cursor changes. The external request
     // target remains untouched, and Files retains its path traversal checks.
     request.match_info_mut().reset();
-    request.match_info_mut().skip(consumed);
+    request
+        .match_info_mut()
+        .skip_bytes(prefix_len + "/ui".len());
     next.call(request).await
 }
 

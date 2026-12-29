@@ -606,6 +606,8 @@ Lua enabled and run
 The remote tests write test keys.
 
 Run `bash scripts/test_embedded_compose.sh IMAGE` with a locally built NazoAuth
-image and Docker Compose. It starts a disposable project, records a token request,
-forcibly removes the server container and checks that the replacement still enforces
-the same limit. Cleanup removes only that project's volumes.
+image and Docker Compose. In a disposable project it checks that PostgreSQL 19
+rejects the 18 volume, restores the database into a separate volume, and can
+serve the migrated tenant. It forcibly replaces the server and checks that the
+token admission limit persists, then reopens the original data on 18. Cleanup
+removes only the test volumes.

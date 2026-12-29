@@ -33,9 +33,10 @@ Requirements:
 - Docker Engine or another Compose-compatible container runtime;
 - Docker Compose v2.
 
-New single-server deployments use PostgreSQL and embedded Nazo-State. For an
-existing Valkey deployment, keep the same Compose project and credentials and
-follow the Valkey instructions below. From the repository root:
+Existing PostgreSQL 18 volumes need the [offline upgrade](#postgresql-18-to-19)
+before starting this revision. New single-server deployments use PostgreSQL 19
+and embedded Nazo-State. For an existing Valkey deployment, keep the same
+Compose project and credentials and follow the Valkey instructions below. From the repository root:
 
 ```sh
 export NAZOAUTH_POSTGRES_PASSWORD='replace-with-a-unique-runtime-password'
@@ -152,6 +153,63 @@ local `nazoauth admin-provision` one-shot command through
 `nazoauthctl admin create`. Credentials are delivered through the
 controller's protected credential path; the authorization server exposes no
 HTTP bootstrap route or embedded setup page.
+
+### PostgreSQL 18 to 19
+
+The PostgreSQL 19 image refuses an 18 cluster in the default volume. For the
+stock Compose database and its two roles, migrate into a fresh volume. Keep
+the same project name, credentials, wrapping key, state epoch and transient
+store. Stop external writers and keep traffic off until verification completes.
+
+With the previous checkout and PostgreSQL 18 running, use a private directory
+outside the build context. Retain the original revision for rollback. Use
+one POSIX shell throughout and stop on any error. Set `COMPOSE_FILE` to
+the files used by the running project, in order, separated by colons.
+
+```sh
+set -eu
+umask 077
+export COMPOSE_FILE="${COMPOSE_FILE:-compose.yml}"
+backup=$(mktemp -d "$HOME/nazo-pg18.XXXXXXXX")
+check_data() {
+  docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U nazoauth_lifecycle -d oauth \
+    -c 'SELECT version FROM __diesel_schema_migrations ORDER BY version;
+        SELECT id, slug, status FROM tenants ORDER BY id;
+        SELECT count(*) FROM users;'
+}
+docker compose stop server
+check_data >"$backup/before"
+docker compose exec -T postgres pg_dump -Fc -U nazoauth_lifecycle -d oauth >"$backup/oauth.dump"
+docker compose down
+```
+
+Switch to this revision. Start only PostgreSQL so the standard roles exist
+before the restore and application migrations cannot race it. For Valkey,
+set `COMPOSE_FILE=compose.yml:compose.valkey.yml` before this step.
+
+```sh
+export NAZOAUTH_POSTGRES_VOLUME="nazo-pg19-$(openssl rand -hex 12)"
+docker volume create "$NAZOAUTH_POSTGRES_VOLUME"
+export COMPOSE_FILE="$COMPOSE_FILE:compose.postgres-volume.yml"
+docker compose up -d --build --wait postgres
+docker compose exec -T postgres pg_restore --single-transaction -U nazoauth_lifecycle -d oauth <"$backup/oauth.dump"
+check_data >"$backup/after"
+cmp "$backup/before" "$backup/after"
+```
+
+Compare any project-specific records too. Save the exact `NAZOAUTH_POSTGRES_VOLUME`
+and `COMPOSE_FILE` values with the existing deployment configuration for every
+subsequent invocation. If using explicit `-f` options, include
+`-f compose.postgres-volume.yml` last. The external volume must already exist.
+Run `docker compose up -d --build` and verify `/health` before reopening traffic.
+Protect the archive as database contents.
+
+For rollback before new writes, run `docker compose down`, return to the
+previous checkout and restore its original Compose environment and files.
+Run `docker compose up -d --build` against the preserved 18 volume and verify
+the same data. After writes resume, switching back would discard changes.
+Use coordinated [recovery](ha-operations.md#state-epoch-and-restore-boundary)
+instead.
 
 ## Standalone Direct TLS
 
