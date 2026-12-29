@@ -305,15 +305,17 @@ fn credential_verifier_resolves_signed_status_after_authentication() {
 fn mdoc_status_signer_must_belong_to_the_credential_iaca() {
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose,
+        PKCS_ECDSA_P256_SHA256,
     };
     futures_executor::block_on(async {
         let (crypto, _, _) = real_crypto_fixture().await;
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca = CertifiedIssuer::self_signed(params, ca_key).unwrap();
         let make_leaf = || {
-            let key = KeyPair::generate().unwrap();
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let mut params = CertificateParams::new(vec!["issuer.example".into()]).unwrap();
             params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
             params
