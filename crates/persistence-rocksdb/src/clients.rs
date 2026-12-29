@@ -10,7 +10,7 @@ use nazo_auth::{
     ValidatedClientRegistration,
 };
 use nazo_identity::{OrganizationId, RealmId, TenantContext, TenantId, ports::RepositoryError};
-use nazo_persistence::SecurityAuditEvent;
+use nazo_persistence::{SecurityAuditEvent, client_registration::StoredRegistration};
 use rocksdb::{SnapshotWithThreadMode, Transaction, TransactionDB};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,8 +22,6 @@ use crate::{
     db::{key, map_error, put, read_snapshot, read_tx},
     users::{admin_principal_tx, corrupt},
 };
-#[path = "client_record.rs"]
-mod record;
 
 pub(crate) const CLIENT_PRINCIPAL: u8 = 0x20;
 pub(crate) const CLIENT_PUBLIC_ID: u8 = 0x21;
@@ -43,7 +41,7 @@ pub(crate) struct ClientPrincipal {
 }
 #[derive(Deserialize)]
 struct ClientRecord {
-    registration: record::StoredRegistration,
+    registration: StoredRegistration,
     require_mtls_bound_tokens: bool,
 }
 #[derive(Serialize)]
@@ -110,13 +108,12 @@ fn domain(
     principal: ClientPrincipal,
     record: ClientRecord,
 ) -> Result<OAuthClient, RepositoryError> {
-    let registration = record.registration.into_domain();
+    let registration = record.registration.into_domain().map_err(corrupt)?;
     if registration.client_id != principal.public_id
         || registration.client_type != principal.client_type
     {
         return Err(corrupt("client authority and registration differ"));
     }
-    registration.security_policy.validate().map_err(corrupt)?;
     Ok(OAuthClient {
         id: principal.id,
         tenant_id: principal.tenant.tenant_id.as_uuid(),
@@ -157,21 +154,18 @@ pub(crate) fn read_client_tx(
 pub(crate) fn client_userinfo(
     snapshot: &SnapshotWithThreadMode<'_, TransactionDB>,
     tenant: Uuid,
-    id: Uuid,
-) -> Result<Option<UserinfoClient>, RepositoryError> {
-    let Some(principal) =
-        read_snapshot::<ClientPrincipal>(snapshot, &key(CLIENT_PRINCIPAL, tenant, id.as_bytes()))?
-    else {
-        return Ok(None);
-    };
-    let row: RegistrationProjection<UserinfoRegistration> =
-        read_snapshot(snapshot, &key(CLIENT_REGISTRATION, tenant, id.as_bytes()))?
-            .ok_or_else(|| corrupt("client registration missing"))?;
+    principal: &ClientPrincipal,
+) -> Result<UserinfoClient, RepositoryError> {
+    let row: RegistrationProjection<UserinfoRegistration> = read_snapshot(
+        snapshot,
+        &key(CLIENT_REGISTRATION, tenant, principal.id.as_bytes()),
+    )?
+    .ok_or_else(|| corrupt("client registration missing"))?;
     row.registration
         .security_policy
         .validate()
         .map_err(corrupt)?;
-    Ok(Some(UserinfoClient {
+    Ok(UserinfoClient {
         is_active: principal.active,
         require_fapi2: row.registration.security_policy.requires_fapi2_security(),
         signed_response_alg: row.registration.userinfo_signed_response_alg,
@@ -179,7 +173,7 @@ pub(crate) fn client_userinfo(
         encrypted_response_enc: row.registration.userinfo_encrypted_response_enc,
         jwks_uri: row.registration.jwks_uri,
         jwks: row.registration.jwks,
-    }))
+    })
 }
 
 pub(crate) fn client_presentation(

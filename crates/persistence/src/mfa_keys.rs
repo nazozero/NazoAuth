@@ -1,4 +1,4 @@
-//! Versioned at-rest TOTP encryption keys owned by the PostgreSQL adapter.
+//! Versioned at-rest TOTP encryption keys shared by native persistence adapters.
 
 #[derive(Clone)]
 pub struct MfaTotpKeyRing {

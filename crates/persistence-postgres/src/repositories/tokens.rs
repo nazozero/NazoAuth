@@ -3,13 +3,15 @@ use diesel::{
     sql_types,
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use nazo_auth::{
     MAX_ACTIVE_REFRESH_FAMILIES_PER_SCOPE, PreparedTokenSubject, RefreshContract, RefreshToken,
     RefreshTokenCommit, RefreshTokenPersistResult, refresh_spent_proof_limit,
 };
 use nazo_identity::ports::RepositoryError;
-use nazo_persistence::SecurityAuditEvent;
+use nazo_persistence::tokens::{
+    AccessTokenPrincipal, token_revoked_audit_event, within_refresh_retry_window,
+};
 use nazo_resource_server::{
     AccessTokenRevocationLookup, ProtectedResourceDependencyError, ResourceServerPortFuture,
     RevocationLookupKey,
@@ -33,8 +35,6 @@ use super::access_token_revocation::{
 
 #[path = "tokens/create_family.rs"]
 mod create_family;
-
-pub(crate) const LOST_REFRESH_TOKEN_RETRY_SECONDS: i64 = 60;
 
 /// Adapter-local lookup after the public string tenant boundary is parsed.
 pub(super) struct TypedRevocationLookupKey<'a> {
@@ -309,26 +309,21 @@ impl TokenRepository {
         key: TypedRevocationLookupKey<'_>,
     ) -> Result<bool, RepositoryError> {
         let tenant_id = key.tenant_id;
-        let Some(client_epoch) = key.client_epoch else {
-            if key.user_epoch.is_some() {
-                return Ok(true);
-            }
-            return self.access_token_revoked(tenant_id, key.jti).await;
-        };
-        if client_epoch < 0 || key.user_epoch.is_some_and(|value| value < 0) {
+        let Some(AccessTokenPrincipal {
+            client_epoch,
+            user_epoch,
+            user_id,
+        }) = AccessTokenPrincipal::parse(
+            key.subject_type,
+            key.user_id,
+            key.client_epoch,
+            key.user_epoch,
+        )
+        else {
             return Ok(true);
-        }
-        let user_epoch = match (key.subject_type, key.user_epoch) {
-            (Some("client"), None) if key.user_id.is_none() => None,
-            (Some("user"), Some(epoch)) => Some(epoch),
-            _ => return Ok(true),
         };
-        let user_id = match key.user_id {
-            Some(value) => match Uuid::parse_str(value) {
-                Ok(value) => Some(value),
-                Err(_) => return Ok(true),
-            },
-            None => None,
+        let Some(client_epoch) = client_epoch else {
+            return self.access_token_revoked(tenant_id, key.jti).await;
         };
         #[derive(diesel::QueryableByName)]
         struct State {
@@ -426,19 +421,13 @@ impl TokenRepository {
                     0
                 };
                 let (client_public_id, source_ip_hash) = audit_context;
-                let event = SecurityAuditEvent {
-                    event_id: Uuid::now_v7(),
-                    event_type: "token_revoked".to_owned(),
-                    event_category: "token_lifecycle".to_owned(),
-                    payload: serde_json::json!({
-                        "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION,
-                        "event_category": "token_lifecycle", "tenant_id": tenant_id,
-                        "client_id": client_public_id,
-                        "token_hash": raw_token_blake3.to_hex().to_string(),
-                        "updated": updated, "source_ip_hash": source_ip_hash,
-                    }),
-                    occurred_at: Timestamp::now(),
-                };
+                let event = token_revoked_audit_event(
+                    tenant_id,
+                    client_public_id,
+                    raw_token_blake3,
+                    updated,
+                    source_ip_hash,
+                );
                 append_fresh_security_audit_on_connection(connection, &event).await?;
                 Ok(updated)
             })
@@ -509,85 +498,6 @@ impl AccessTokenRevocationLookup for TokenRepository {
     }
 }
 
-fn validate_refresh_commit(refresh: &RefreshTokenCommit) -> Result<(), RepositoryError> {
-    let contract = refresh.contract();
-    let valid_audiences = |values: &[String]| {
-        !values.is_empty() && values.iter().all(|value| !value.trim().is_empty())
-    };
-    if !contract.authentication_context.is_well_formed()
-        || contract.subject.trim().is_empty()
-        || !valid_audiences(&contract.audiences)
-    {
-        return Err(RepositoryError::Consistency(
-            "refresh token requires a complete immutable authentication contract".to_owned(),
-        ));
-    }
-    match refresh {
-        RefreshTokenCommit::IssueNew { token, contract } => {
-            if contract.authentication_context.version
-                != nazo_auth::RefreshTokenAuthenticationContext::CURRENT_VERSION
-                || token.rotated_from_id.is_some()
-                || token.lost_response_retry.is_some()
-                || token.audiences != contract.audiences
-            {
-                return Err(RepositoryError::Consistency(
-                    "new refresh family must retain the complete original grant".to_owned(),
-                ));
-            }
-        }
-        RefreshTokenCommit::UseExisting {
-            authority,
-            rotation,
-        } => {
-            if authority
-                .id_token_sid
-                .as_deref()
-                .is_some_and(|sid| sid.trim().is_empty())
-                || authority.family_id.is_nil()
-                || authority.member_id.is_nil()
-                || !valid_audiences(&authority.current_audiences)
-                || !nazo_auth::is_subset(&authority.current_audiences, &contract.audiences)
-            {
-                return Err(RepositoryError::Consistency(
-                    "refresh source audience exceeds its original grant".to_owned(),
-                ));
-            }
-            if let Some(token) = rotation
-                && (token.family_id != authority.family_id
-                    || token.tenant_id != authority.tenant_id
-                    || token.client_id != authority.client_id
-                    || token.user_id != authority.user_id
-                    || token.rotated_from_id != Some(authority.member_id)
-                    || !nazo_auth::is_subset(&token.audiences, &authority.current_audiences)
-                    || token.dpop_jkt != authority.dpop_jkt
-                    || token.mtls_x5t_s256 != authority.mtls_x5t_s256
-                    || token.client_attestation_jkt != authority.client_attestation_jkt)
-            {
-                return Err(RepositoryError::Consistency(
-                    "refresh replacement does not preserve its source authority".to_owned(),
-                ));
-            }
-        }
-    }
-    if let Some(token) = refresh.token()
-        && (token.family_id.is_nil()
-            || token.member_id.is_nil()
-            || token.raw_token.is_empty()
-            || token
-                .id_token_sid
-                .as_deref()
-                .is_some_and(|sid| sid.trim().is_empty())
-            || !valid_audiences(&token.audiences)
-            || contract.authentication_context.auth_time > token.issued_at.as_second()
-            || token.expires_at <= token.issued_at)
-    {
-        return Err(RepositoryError::Consistency(
-            "refresh token requires a complete current authentication contract".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn persisted_contract(contract: &RefreshContract) -> Result<(Vec<u8>, Value), RepositoryError> {
     let value = serde_json::to_value(contract).map_err(|error| {
         RepositoryError::Consistency(format!("refresh contract could not be serialized: {error}"))
@@ -613,7 +523,6 @@ pub(crate) struct PreparedRefreshContract {
 pub(crate) fn prepare_refresh_contract(
     refresh: &RefreshTokenCommit,
 ) -> Result<Option<PreparedRefreshContract>, RepositoryError> {
-    validate_refresh_commit(refresh)?;
     let RefreshTokenCommit::IssueNew { contract, .. } = refresh else {
         return Ok(None);
     };
@@ -907,15 +816,13 @@ impl RefreshPresentationRow {
                 Some(successor_member_id),
             ) => {
                 let eligible = retry.is_some_and(|(client_id, now)| {
-                    let elapsed = now.duration_since(spent_at);
                     self.family.client_id == client_id
                         && (self.family.dpop_jkt.is_some() || self.family.mtls_x5t_s256.is_some())
                         && self.family.current_member_id == successor_member_id
                         && self.family.revoked_at.is_none()
                         && self.family.reuse_detected_at.is_none()
                         && self.family.current_expires_at > now
-                        && elapsed >= SignedDuration::ZERO
-                        && elapsed <= SignedDuration::from_secs(LOST_REFRESH_TOKEN_RETRY_SECONDS)
+                        && within_refresh_retry_window(spent_at, now)
                 });
                 // Preserve dependency-error ordering: candidate projection errors
                 // are returned only after the application authenticates the holder.
@@ -1138,26 +1045,16 @@ async fn persist_refresh_token_inner(
                     oauth_refresh_spent_tokens::refresh_token_blake3
                         .eq(retry.original_blake3.as_slice()),
                 )
-                .select((
-                    oauth_refresh_spent_tokens::successor_member_id,
-                    oauth_refresh_spent_tokens::spent_at,
-                ))
-                .first::<(Uuid, jiff_diesel::Timestamp)>(connection)
+                .filter(oauth_refresh_spent_tokens::token_family_id.eq(token.family_id))
+                .filter(oauth_refresh_spent_tokens::member_id.eq(retry.original_id))
+                .filter(oauth_refresh_spent_tokens::successor_member_id.eq(rotated_from_id))
+                .select(oauth_refresh_spent_tokens::spent_at)
+                .first::<jiff_diesel::Timestamp>(connection)
                 .await
                 .optional()?;
-            let elapsed =
-                edge.map(|(_, spent_at)| retry.retry_started_at.duration_since(spent_at.into()));
-            let edge_valid = matches!(
-                edge,
-                Some((successor_member_id, _))
-                    if successor_member_id == rotated_from_id
-            ) && matches!(
-                elapsed,
-                Some(elapsed)
-                    if elapsed >= SignedDuration::ZERO
-                        && elapsed <= SignedDuration::from_secs(LOST_REFRESH_TOKEN_RETRY_SECONDS)
-            );
-            if !edge_valid {
+            if !edge.is_some_and(|spent_at| {
+                within_refresh_retry_window(spent_at.into(), retry.retry_started_at)
+            }) {
                 compromise_family(connection, token.tenant_id, token.family_id).await?;
                 return Ok((RefreshTokenPersistResult::RotationConflict, None));
             }

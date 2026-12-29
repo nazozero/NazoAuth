@@ -1,6 +1,7 @@
 use super::*;
 use crate::db::{put, read};
 use nazo_identity::{OrganizationId, RealmId, TenantContext, UserId, UserRole};
+use serde_json::json;
 use std::path::PathBuf;
 
 struct Fixture {

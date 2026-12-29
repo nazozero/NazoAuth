@@ -19,7 +19,6 @@ mod keys;
 mod logout;
 mod maintenance;
 mod mfa;
-mod mfa_keys;
 mod mtls;
 mod passkeys;
 mod provider;
@@ -30,7 +29,7 @@ mod tenant_resources;
 mod tokens;
 mod users;
 
-pub use mfa_keys::{MfaTotpKey, MfaTotpKeyError, MfaTotpKeyRing};
+pub use nazo_persistence::{MfaTotpKey, MfaTotpKeyError, MfaTotpKeyRing};
 pub use tenant_resources::RocksDbTenantResourceExecutor;
 
 use std::{path::Path, sync::Arc};

@@ -10,8 +10,12 @@ use nazo_identity::{
     Principal, TenantId,
     ports::{MtlsTrustAnchorStore, RepositoryError},
 };
-use nazo_persistence::SecurityAuditEvent;
-use serde_json::{Value, json};
+use nazo_persistence::{
+    SecurityAuditEvent,
+    authorization::{bind_decision_audit_payload, validate_decision_input},
+};
+use serde_json::Value;
+
 use uuid::Uuid;
 
 use crate::{
@@ -57,34 +61,7 @@ fn invalid() -> RepositoryError {
     RepositoryError::Consistency("invalid authorization decision".into())
 }
 
-fn digest(value: &[u8]) -> Value {
-    Value::String(blake3::hash(value).to_hex().to_string())
-}
-
-fn prepare_event(
-    input: &AuthorizationDecisionCommit,
-    tenant: Uuid,
-) -> Result<SecurityAuditEvent, RepositoryError> {
-    if input.tenant_id != tenant
-        || tenant.is_nil()
-        || input.user_id.is_nil()
-        || input.user_epoch < 0
-        || input.event_id.is_nil()
-        || input.request_id.is_empty()
-        || input.request_id.len() > 512
-        || input.client_id.is_empty()
-        || input.client_id.len() > 512
-        || input
-            .pushed_request_uri
-            .as_ref()
-            .is_some_and(|s| s.is_empty() || s.len() > 1024)
-        || input.retain_until < input.valid_until
-        || input.retain_until < input.occurred_at
-        || !input.audit_fields.is_object()
-        || !input.authorization_details.is_array()
-    {
-        return Err(invalid());
-    }
+fn validate_decision_evidence(input: &AuthorizationDecisionCommit) -> Result<(), RepositoryError> {
     let hex_digest = |value: &Value| {
         value.as_str().is_some_and(|s| {
             s.len() == 64
@@ -92,22 +69,11 @@ fn prepare_event(
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
     };
-    let mut payload = json!({
-        "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION,
-        "event_category": "authorization", "tenant_id": tenant,
-        "user_id": input.user_id, "client_id": input.client_id,
-        "decision": input.decision.as_str(), "valid_until": input.valid_until,
-        "retain_until": input.retain_until, "scope": input.scopes.join(" "),
-        "request_id_hash": digest(input.request_id.as_bytes()),
-    });
-    // Caller-supplied fields are deliberately restricted to public evidence.
-    // Request/PAR/resources/detail hashes are bound to this exact operation.
     for field in ["source_ip_hash", "pushed_request_digest"] {
-        if let Some(value) = input.audit_fields.get(field) {
-            if !hex_digest(value) {
-                return Err(invalid());
-            }
-            payload[field] = value.clone();
+        if let Some(value) = input.audit_fields.get(field)
+            && !hex_digest(value)
+        {
+            return Err(invalid());
         }
     }
     match input.decision {
@@ -125,9 +91,6 @@ fn prepare_event(
             {
                 return Err(invalid());
             }
-            for field in ["code_id", "code_hash", "code_payload_digest"] {
-                payload[field] = input.audit_fields[field].clone();
-            }
         }
         AuthorizationDecisionKind::Deny => {
             if ["code_id", "code_hash", "code_payload_digest"]
@@ -138,46 +101,24 @@ fn prepare_event(
             }
         }
     }
-    if let Some(par) = &input.pushed_request_uri {
-        payload["pushed_request_uri_hash"] = digest(par.as_bytes());
-    }
-    if !input.resource_indicators.is_empty() {
-        let mut hash = blake3::Hasher::new();
-        for (index, resource) in input.resource_indicators.iter().enumerate() {
-            if index > 0 {
-                hash.update(b"\x1f");
-            }
-            hash.update(resource.as_bytes());
-        }
-        payload["resource_digest"] = Value::String(hash.finalize().to_hex().to_string());
-    }
-    if input
-        .authorization_details
-        .as_array()
-        .is_some_and(|a| !a.is_empty())
-    {
-        let mut hash = blake3::Hasher::new();
-        serde_json::to_writer(&mut hash, &input.authorization_details).map_err(|_| invalid())?;
-        payload["authorization_details_digest"] =
-            Value::String(hash.finalize().to_hex().to_string());
-    }
-    if !nazo_persistence::security_audit_payload_within_limit(&payload) {
-        return Err(invalid());
-    }
-    Ok(SecurityAuditEvent {
-        event_id: input.event_id,
-        event_type: "authorization_decision_committed".into(),
-        event_category: "authorization".into(),
-        payload,
-        occurred_at: input.occurred_at,
-    })
+    Ok(())
 }
 
 fn commit(
     store: &RocksDb,
-    input: AuthorizationDecisionCommit,
+    mut input: AuthorizationDecisionCommit,
 ) -> Result<AuthorizationDecisionCommitResult, RepositoryError> {
-    let event = prepare_event(&input, store.tenant_id)?;
+    validate_decision_input(&input, store.tenant_id).map_err(|_| invalid())?;
+    validate_decision_evidence(&input)?;
+    let (request_hash, par_hash) =
+        bind_decision_audit_payload(&mut input).map_err(|_| invalid())?;
+    let event = SecurityAuditEvent {
+        event_id: input.event_id,
+        event_type: "authorization_decision_committed".into(),
+        event_category: "authorization".into(),
+        payload: input.audit_fields,
+        occurred_at: input.occurred_at,
+    };
     let tx = store.transaction();
     let tenant = input.tenant_id;
     // The public identifier is immutable. Lock the actual authority records in
@@ -230,15 +171,8 @@ fn commit(
         }
         AuthorizationDecisionKind::Deny => {}
     }
-    let request_key = key(
-        REQUEST,
-        tenant,
-        blake3::hash(input.request_id.as_bytes()).as_bytes(),
-    );
-    let par_key = input
-        .pushed_request_uri
-        .as_ref()
-        .map(|uri| key(PAR, tenant, blake3::hash(uri.as_bytes()).as_bytes()));
+    let request_key = key(REQUEST, tenant, request_hash.as_bytes());
+    let par_key = par_hash.map(|hash| key(PAR, tenant, hash.as_bytes()));
     if tx
         .get_pinned_for_update(&request_key, true)
         .map_err(map_error)?

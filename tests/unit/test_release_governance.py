@@ -92,10 +92,15 @@ class ReleaseGovernanceTests(unittest.TestCase):
                 for pinned in (
                     "ca-certificates",
                     "gzip=",
+                    "libc-bin=",
+                    "libc6=",
                     "libpcre2-8-0=",
                     "libsqlite3-0=",
                     "libzstd1=",
+                    "login.defs=",
+                    "passwd=",
                     "perl-base=",
+                    "zlib1g=",
                 ):
                     self.assertIn(pinned, packages)
                 for package, version in re.findall(r"(\S+)=([^\s\\]*)", packages):
@@ -541,7 +546,9 @@ class ReleaseGovernanceTests(unittest.TestCase):
             'protocol_asset="nazo-operator-protocol-${GITHUB_REF_NAME#v}.crate"',
             publish,
         )
-        self.assertIn('test "$(wc -l < "$allowed_names")" -eq 10', publish)
+        self.assertIn('test "$(wc -l < "$allowed_names")" -eq 12', publish)
+        self.assertIn('"$crypto_asset" LICENSE NOTICE >> "$allowed_names"', publish)
+        self.assertIn('"target/release-protocol/$crypto_asset" LICENSE NOTICE; do', publish)
         self.assertIn(
             'diff -u "$allowed_names" <(sort "$remote_names")', publish
         )

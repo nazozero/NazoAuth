@@ -1,21 +1,21 @@
 # Single-process RocksDB deployment
 
-`nazoauth-rocksdb` is an opt-in native executable for one server process with a
-local durable database. It implements the existing persistence ports with
-RocksDB `TransactionDB`. The ordinary `nazoauth` executable, release images and
-managed PostgreSQL deployment keep their existing backend. Cloudflare Workers
-continue to use D1.
+A source build of `nazoauth` with the `rocksdb` feature can store durable data
+in a local RocksDB `TransactionDB`. PostgreSQL remains the default, including
+when the feature is compiled in. Official releases and Workers retain their
+existing storage adapters.
 
-The RocksDB executable still uses Valkey for transient security state and the
-normal local/S3 avatar adapter. It does not provide a multi-process database,
-replication, PostgreSQL role isolation, or an independent audit exporter.
+The host selects transient state independently. Omit `VALKEY_URL` for embedded
+Nazo-State or supply a [standalone RESP endpoint](configuration.md#transient-state).
+The normal local/S3 avatar adapter applies. RocksDB has a single owner and
+does not provide replication, PostgreSQL role isolation or a separate exporter.
 
 ## Build and configuration
 
 Build from source with the optional native feature:
 
 ```sh
-cargo build --release -p nazo-server --features rocksdb --bin nazoauth-rocksdb
+cargo build --release -p nazo-server --features rocksdb --bin nazoauth
 ```
 
 The native build needs a C++ compiler and libclang for the RocksDB bindings in
@@ -25,20 +25,19 @@ addition to the workspace's usual build dependencies. Only the optional
 Use the normal [native configuration](configuration.md), with these values:
 
 ```yaml
-DATABASE_URL: "runtime/rocksdb"
+DATABASE_URL: "file:///var/lib/nazo_oauth/rocksdb"
 SECURITY_AUDIT_REQUIRE_LEAST_PRIVILEGE: false
 AUDIT_ANCHOR_MODE: "disabled"
 ```
 
-For this executable, `DATABASE_URL` names a filesystem directory, not a network
-connection string. Relative paths resolve against the configuration working
-directory, just like other persistent native paths. A URL containing `://` is
-rejected. The default is `runtime/rocksdb`; `DATABASE_MAX_CONNECTIONS` does not
-create a RocksDB connection pool. Put the directory on a local persistent
+Use an absolute local `file:` URL without a query or fragment. All commands
+select persistence from the same `DATABASE_URL`. Use a separate directory
+from the Nazo-State WAL. `DATABASE_MAX_CONNECTIONS` is unused with RocksDB.
+Put the directory on a local persistent
 volume owned by the service account. Do not place it on an ephemeral container
 layer or share it between instances.
 
-Keep the normal deployment identity, `VALKEY_URL`, fresh initial
+Keep the normal deployment identity, fresh initial
 `VALKEY_STATE_EPOCH`, issuer, signing-key wrapping root and transport settings.
 The same TOTP and OpenID4VC encryption configuration applies. Supply and back
 up the encryption roots independently of the database ciphertext.
@@ -47,15 +46,15 @@ With the configuration and encryption roots in place, initialize the directory
 and tenant signing material, then start the service:
 
 ```sh
-./target/release/nazoauth-rocksdb migrate
-./target/release/nazoauth-rocksdb server
+./target/release/nazoauth migrate
+./target/release/nazoauth server
 ```
 
 The adapter creates schema version 1 on first open and rejects unknown schema
 versions. `migrate` initializes the existing native tenant/bootstrap lifecycle;
 there is no PostgreSQL-to-RocksDB data conversion. Start with a new directory or
 restore a backup made by this adapter. Existing NazoAuthCtl PostgreSQL
-installation/release workflows do not provision this source-built executable.
+installation/release workflows do not provision this backend.
 
 ## Ownership and durability
 
@@ -120,12 +119,12 @@ before relying on a backup.
 
 1. Keep public ingress closed and stop the server. Restore a complete backup
    into a separate directory and restore its matching encryption material.
-2. Point the RocksDB executable at that directory. Use a compatible schema and
+2. Set `DATABASE_URL` to the restored directory URL. Use a compatible schema and
    application revision. A directory copied from PostgreSQL or a partially
    restored RocksDB directory is not valid input.
 3. Select a **new UUIDv7 `VALKEY_STATE_EPOCH`** before starting the restored
    candidate. Never reuse the pre-restore transient namespace or restore an old
-   Valkey snapshot as a security-state shortcut.
+   transient-state snapshot.
 4. Execute the normal accepted `RecoveryInvalidate` operator operation against
    the stopped instance's restored store. It durably revokes refresh families
    and records the replayable `not_before` receipt. Keep the same operation
@@ -163,14 +162,14 @@ backends. Each flow commits an authorization-code issuance and its required
 audit, reads the current refresh and OIDC subject projection, then commits a
 rotation and its required audit. Each worker has its own user and shares the
 client, so concurrency does not accidentally exceed the ten-live-family limit
-for a user/client pair. There is no HTTP transport, Valkey, signing or password
+for a user/client pair. The measurement excludes HTTP transport, transient state, signing and password
 hashing in the measured flow.
 
 Build the optimized example, then use an installed PostgreSQL 18.7 server and
 client toolchain. Choose a new directory on a real local disk for `--work-dir`:
 
 ```sh
-cargo build --release -p nazo-rocksdb --example token_repository_bench
+cargo build --release -p nazo-server --features rocksdb --example token_repository_bench
 python3 scripts/bench-rocksdb-postgres.py \
   --binary target/release/examples/token_repository_bench \
   --pg-bin /usr/lib/postgresql/18/bin \

@@ -7,6 +7,7 @@ use nazo_auth::{
     StoredAuthorizationGrant, stored_grant_covers_requested_authorization,
 };
 use nazo_identity::ports::RepositoryError;
+use nazo_persistence::authorization::{bind_decision_audit_digests, validate_decision_input};
 use uuid::Uuid;
 
 use crate::{DbPool, get_conn, pool::DiscardOnDrop};
@@ -46,7 +47,7 @@ impl AuthorizationRepositoryPort for AuthorizationFlowRepository {
     ) -> AuthorizationFuture<'_, AuthorizationDecisionCommitResult> {
         Box::pin(async move {
             validate_decision_input(&input, self.tenant_id)?;
-            bind_decision_audit_digests(&mut input);
+            bind_decision_audit_digests(&mut input)?;
             let pool = self.pool.clone();
             // Same physical-connection protection as token issuance. Cancelling
             // the request aborts the task and discards its unconfirmed connection.
@@ -276,80 +277,6 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PromptNoneAdmissio
 struct DecisionOutcomeRow {
     #[diesel(sql_type = sql_types::Text)]
     outcome: String,
-}
-
-// Only hashes of request handles and detailed authorization enter the audit
-// export. Bind them to the exact durable input, never caller-supplied labels.
-fn bind_decision_audit_digests(input: &mut AuthorizationDecisionCommit) {
-    let digest = |value: &str| {
-        serde_json::Value::String(blake3::hash(value.as_bytes()).to_hex().to_string())
-    };
-    let fields = input
-        .audit_fields
-        .as_object_mut()
-        .expect("validated audit object");
-    fields.insert("request_id_hash".to_owned(), digest(&input.request_id));
-    let resource_digest = (!input.resource_indicators.is_empty()).then(|| {
-        let mut hasher = blake3::Hasher::new();
-        for (index, resource) in input.resource_indicators.iter().enumerate() {
-            if index > 0 {
-                hasher.update(b"\x1f");
-            }
-            hasher.update(resource.as_bytes());
-        }
-        serde_json::Value::String(hasher.finalize().to_hex().to_string())
-    });
-    let authorization_details_digest = input
-        .authorization_details
-        .as_array()
-        .filter(|details| !details.is_empty())
-        .map(|_| {
-            let mut hasher = blake3::Hasher::new();
-            serde_json::to_writer(&mut hasher, &input.authorization_details)
-                .expect("JSON value serializes into BLAKE3");
-            serde_json::Value::String(hasher.finalize().to_hex().to_string())
-        });
-    for (key, value) in [
-        ("resource_digest", resource_digest),
-        ("authorization_details_digest", authorization_details_digest),
-        (
-            "pushed_request_uri_hash",
-            input.pushed_request_uri.as_deref().map(digest),
-        ),
-    ] {
-        if let Some(value) = value {
-            fields.insert(key.to_owned(), value);
-        } else {
-            fields.remove(key);
-        }
-    }
-}
-
-fn validate_decision_input(
-    input: &AuthorizationDecisionCommit,
-    tenant_id: Uuid,
-) -> Result<(), AuthorizationPortError> {
-    if input.tenant_id != tenant_id
-        || input.tenant_id.is_nil()
-        || input.user_id.is_nil()
-        || input.user_epoch < 0
-        || input.event_id.is_nil()
-        || input.request_id.is_empty()
-        || input.request_id.len() > 512
-        || input.client_id.is_empty()
-        || input.client_id.len() > 512
-        || input
-            .pushed_request_uri
-            .as_ref()
-            .is_some_and(|uri| uri.is_empty() || uri.len() > 1024)
-        || input.retain_until < input.valid_until
-        || input.retain_until < input.occurred_at
-        || !input.audit_fields.is_object()
-        || !input.authorization_details.is_array()
-    {
-        return Err(AuthorizationPortError::CorruptData);
-    }
-    Ok(())
 }
 
 // Both execution modes share the exact statement and outcome validation.

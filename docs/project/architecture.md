@@ -18,9 +18,9 @@ JavaScript/WASM runtime bindings. The image copies only the native executable an
 its source identity into the runtime stage; Worker/Web assets and generated output
 are excluded from its build context.
 
-The optional native `rocksdb` feature adds the source-built `nazoauth-rocksdb`
-executable. Its launcher binds the same persistence ports to `nazo-rocksdb` and
-retains the separate Valkey state adapter. One process owns the local database;
+The optional native `rocksdb` feature enables a local `file:` database URL in
+`nazoauth`. The host binds the same persistence ports to `nazo-rocksdb` for
+that URL. Transient state is selected independently. One process owns the local database;
 the [RocksDB deployment guide](../operations/rocksdb.md) defines its offline
 operator, audit and backup boundaries. The default executable and releases
 continue to select PostgreSQL.
@@ -62,10 +62,10 @@ package names retain the `nazo-` namespace and do not determine directory names.
 | `scim-events` | `nazo-scim-events` | Framework-neutral SCIM security-event and delivery data types used by identity, persistence, and HTTP presentation. |
 | `openid4vci` | `nazo-openid4vci` | Framework-independent OpenID4VCI issuance protocol types, validation, and transaction behavior. |
 | `openid4vp` | `nazo-openid4vp` | Framework-independent OpenID4VP verifier protocol types, validation, and presentation behavior. |
-| `persistence` | `nazo-persistence` | Database-neutral semantic persistence contracts and application-facing records, including tenant directory and protocol/credential stores. It contains no SQL, connection, transaction, or driver API. |
+| `persistence` | `nazo-persistence` | Database-neutral semantic persistence contracts and application-facing records, including tenant directory and protocol/credential stores. Shared checks bind token and authorization audit evidence to the accepted input. JSON-backed stores share client and runtime record decoding while their adapters set numeric precision. It contains no SQL, connection, transaction, or driver API. |
 | `persistence-postgres` | `nazo-postgres` | Durable PostgreSQL adapter: Diesel schema and rows, pool, queries, repository implementations, explicit row/domain conversion, migrations, and transaction boundaries. Rows never leave this crate. |
 | `persistence-rocksdb` | `nazo-rocksdb` | Optional single-process native persistence and provider: tenant-scoped keys, pinned reads, synchronous WAL transactions, snapshots, durable replay and required audit. The native launcher owns the database directory and lifecycle. |
-| `state-store-valkey` | `nazo-valkey` | Atomic state-store adapter: Fred connection handling, stable keys and payloads, TTL, Lua operations, replay/session/short-lived protocol state, and rate-limit storage. It owns storage mechanics, not protocol or identity policy. |
+| `state-store-valkey` | `nazo-valkey` | Shared key namespace, payloads and transient-state ports. Remote standalone RESP uses Fred and atomic Lua scripts. Embedded Nazo-State uses the core WriteStore API, native transactions and periodic WAL synchronization. It owns storage mechanics, not protocol or identity policy. |
 | `runtime-capabilities` | `nazo-runtime-modules` | Runtime-controllable protocol capability identifiers, desired and actual lifecycle state, revision rules, immutable active snapshots, dependency checks, disable policy, request leases, and audit event types. |
 | `http-actix` | `nazo-http-actix` | Actix request/body conversion, route binding and response conversion through the public `nazoauth` adapter contract. It supplies connection facts and does not construct application services or interpret protocol policy. |
 | `http-worker` | `nazo-http-worker` | Cloudflare Workers transport conversion, bounded streaming and authenticated ingress facts through the same facade. |
@@ -73,7 +73,7 @@ package names retain the `nazo-` namespace and do not determine directory names.
 | `server-worker` | `nazo-server-worker` | Workers bindings/secrets, host profile selection, prepared application lifecycle and scheduled maintenance; native offline provisioning is feature gated. |
 | `authorization-server` | `nazo-oauth-server` | Host-independent application capabilities: authorization and token flows, domain operations, typed contracts, semantic ports, and worker operations. It does not load process configuration, register Actix routes, open connections, or schedule native background tasks. |
 | `authorization-server-postgres` | `nazo-oauth-server-postgres` | PostgreSQL provider: binds an existing pool and repositories to application persistence ports. Native startup, migration/operator execution, and pool construction belong to `nazo-server`. It has no Valkey dependency. |
-| `authorization-server-valkey` | `nazo-oauth-server-valkey` | Valkey provider: composes tenant-scoped transient-state ports and namespace bindings from a supplied client, with no persistent-database dependency. The native launcher owns configuration and connection startup. |
+| `authorization-server-valkey` | `nazo-oauth-server-valkey` | State provider: composes tenant-scoped transient-state ports and namespace bindings from a supplied client, with no persistent-database dependency. The native launcher owns configuration and connection startup. |
 | `authorization-server-object-store` | `nazo-oauth-server-object-store` | Concrete S3-compatible avatar storage, including credentials and request signing. The native host selects local or S3 storage and constructs the tenant binding. |
 | `nazoauth` | `nazoauth` | Framework-neutral embedding API, application composition and HTTP protocol adaptation. It owns route identity, request interpretation, security presentation and response bytes, including OpenID4VC endpoints. Its integration contract uses standard HTTP values and connection facts. |
 | `server` | `nazo-server` | Native host and `nazoauth` executable: process configuration, launchers, tenant/bootstrap resources, HTTP listener wiring, CLI/operator tasks, TLS, process adapters, local storage and background scheduling. It binds concrete infrastructure to the neutral facade. |
@@ -424,7 +424,7 @@ see [authorization-code redemption](../protocol/authorization-code-redemption.md
 
 Client-attestation PoP carries a verified absolute acceptance window through a
 dedicated authorization state port. The core owns its age/skew policy; the
-Valkey adapter owns atomic owner-clock acceptance and NX consumption. Token and
+transient-state adapter owns atomic owner-clock acceptance and NX consumption. Token and
 PAR use the same replay key and deadline. Unknown consumption rejects the
 request before publication. Clock continuity, preserved replay markers and
 coordinated upgrades remain deployment requirements; see

@@ -368,6 +368,30 @@ async fn public_rotation_retains_all_live_proofs_and_confidential_rotation_is_bo
 }
 
 #[tokio::test]
+async fn new_and_rotated_members_cannot_reuse_current_or_spent_digests() {
+    let fixture = Fixture::new("confidential");
+    let db = fixture.db();
+    db.commit_token_issuance(new_family("first")).await.unwrap();
+    let first = db.refresh_token(TENANT, "first").await.unwrap().unwrap();
+    db.commit_token_issuance(rotation(&first, "next"))
+        .await
+        .unwrap();
+    let current = db.refresh_token(TENANT, "next").await.unwrap().unwrap();
+    for raw in ["first", "next"] {
+        for input in [new_family(raw), rotation(&current, raw)] {
+            assert_eq!(
+                db.commit_token_issuance(input).await,
+                Err(nazo_auth::TokenPortError::Conflict)
+            );
+        }
+    }
+    assert_eq!(
+        db.refresh_token(TENANT, "next").await.unwrap(),
+        Some(current)
+    );
+}
+
+#[tokio::test]
 async fn sender_bound_retry_requires_the_direct_predecessor_and_preserves_claims() {
     let fixture = Fixture::new("confidential");
     let mut input = new_family("bound-original");

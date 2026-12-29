@@ -3,11 +3,18 @@ use jiff::{SignedDuration, Timestamp};
 use nazo_auth::{
     CommitTokenIssuance, CommitTokenIssuanceResult, NewRefreshToken, PreparedTokenSubject,
     RefreshContract, RefreshToken, RefreshTokenCommit, RefreshTokenSnapshot, SingleUseRedemption,
-    TokenFuture, TokenIssuanceMode, TokenPortError, TokenPrincipalState, TokenRepositoryPort,
-    TokenRevocation, UserinfoSnapshot,
+    TokenFuture, TokenIssuanceMode, TokenPrincipalState, TokenRepositoryPort, TokenRevocation,
+    UserinfoSnapshot,
 };
 use nazo_identity::{Principal, SubjectClaims, ports::RepositoryError};
-use nazo_persistence::SecurityAuditEvent;
+use nazo_persistence::{
+    SecurityAuditEvent,
+    tokens::{
+        AccessTokenPrincipal, map_repository_error, refresh_reuse_audit_event,
+        requires_subject_binding, token_issued_audit_event, token_revoked_audit_event,
+        validate_commit_input, within_refresh_retry_window,
+    },
+};
 use nazo_resource_server::{
     AccessTokenRevocationLookup, MAX_ACCESS_TOKEN_CLOCK_SKEW_SECONDS,
     ProtectedResourceDependencyError, ResourceServerPortFuture, RevocationLookupKey,
@@ -21,7 +28,7 @@ use crate::{
     audit::append_in_tx,
     clients::{CLIENT_PRINCIPAL, CLIENT_PUBLIC_ID, ClientPrincipal},
     db::{decode, delete_expiring, key, map_error, put, put_expiring, read_snapshot, read_tx},
-    users::{USER_CLAIMS, USER_PRINCIPAL},
+    users::{USER_CLAIMS, USER_PRINCIPAL, read_principal_tx},
 };
 
 pub(crate) const FAMILY: u8 = 0x50;
@@ -35,12 +42,11 @@ pub(crate) const RECEIPT: u8 = 0x57;
 pub(crate) const REVOCATION: u8 = 0x59;
 const SUBJECT: u8 = 0x5a;
 pub(crate) const SPENT_ORDER: u8 = 0x5b;
-const RETRY_SECONDS: i64 = 60;
 
 type Tx<'a> = Transaction<'a, TransactionDB>;
 type Snapshot<'a> = SnapshotWithThreadMode<'a, TransactionDB>;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Family {
     client_id: Uuid,
     user_id: Option<Uuid>,
@@ -113,15 +119,6 @@ fn invalid(message: &'static str) -> RepositoryError {
     RepositoryError::Consistency(message.to_owned())
 }
 
-fn token_error(error: RepositoryError) -> TokenPortError {
-    match error {
-        RepositoryError::Unavailable => TokenPortError::Unavailable,
-        RepositoryError::Conflict | RepositoryError::AlreadyProcessed => TokenPortError::Conflict,
-        RepositoryError::Consistency(_) => TokenPortError::CorruptData,
-        RepositoryError::NotFound | RepositoryError::Unexpected(_) => TokenPortError::Unexpected,
-    }
-}
-
 fn joined(first: &Uuid, tail: &[u8]) -> Vec<u8> {
     let mut id = Vec::with_capacity(16 + tail.len());
     id.extend_from_slice(first.as_bytes());
@@ -129,19 +126,12 @@ fn joined(first: &Uuid, tail: &[u8]) -> Vec<u8> {
     id
 }
 
-fn scope_key(tenant: Uuid, client: Uuid, user: Option<Uuid>) -> Vec<u8> {
-    key(
-        SCOPE,
-        tenant,
-        &joined(&client, user.unwrap_or(Uuid::nil()).as_bytes()),
-    )
-}
-
 fn spent_order_key(tenant: Uuid, spent: &Spent) -> Vec<u8> {
-    let mut suffix = Vec::with_capacity(40);
-    suffix.extend_from_slice(spent.family_id.as_bytes());
-    suffix.extend_from_slice(&((spent.spent_at.as_microsecond() as u64) ^ (1 << 63)).to_be_bytes());
-    suffix.extend_from_slice(spent.member_id.as_bytes());
+    let mut suffix = [0; 40];
+    suffix[..16].copy_from_slice(spent.family_id.as_bytes());
+    suffix[16..24]
+        .copy_from_slice(&((spent.spent_at.as_microsecond() as u64) ^ (1 << 63)).to_be_bytes());
+    suffix[24..].copy_from_slice(spent.member_id.as_bytes());
     key(SPENT_ORDER, tenant, &suffix)
 }
 
@@ -151,188 +141,6 @@ fn retention(expiry: Timestamp) -> Result<Timestamp, RepositoryError> {
             MAX_ACCESS_TOKEN_CLOCK_SKEW_SECONDS,
         ))
         .map_err(|_| invalid("token retention deadline is not representable"))
-}
-
-fn validate_input(input: &CommitTokenIssuance) -> Result<Timestamp, RepositoryError> {
-    if input.issuance_id.is_nil()
-        || input.tenant_id.is_nil()
-        || input.client_id.is_nil()
-        || input.access_token_jti.trim().is_empty()
-        || input.subject.is_empty()
-        || input.subject.chars().count() > 255
-        || input.principal_state.client_epoch < 0
-        || input
-            .principal_state
-            .user_epoch
-            .is_some_and(|epoch| epoch < 0)
-        || input.principal_state.user_epoch.is_some() != input.user_id.is_some()
-    {
-        return Err(invalid("token issuance commit input is malformed"));
-    }
-    match &input.mode {
-        TokenIssuanceMode::SingleUse { grant_key, .. }
-            if grant_key.trim().is_empty() || grant_key.starts_with("authorization_code:") =>
-        {
-            return Err(invalid("single-use grant identity is malformed"));
-        }
-        TokenIssuanceMode::AuthorizationCode { code_identity, .. }
-            if !code_identity.starts_with("authorization_code:v2:") =>
-        {
-            return Err(invalid("authorization code identity is malformed"));
-        }
-        _ => {}
-    }
-    let authorization_id = input
-        .refresh_token
-        .as_ref()
-        .map(RefreshTokenCommit::family_id)
-        .unwrap_or(input.issuance_id);
-    if input
-        .authorization_id
-        .is_some_and(|id| id != authorization_id)
-    {
-        return Err(invalid(
-            "authorization reference does not match issuance source",
-        ));
-    }
-    if let Some(refresh) = input.refresh_token.as_ref() {
-        let (tenant, client, user) = match refresh {
-            RefreshTokenCommit::IssueNew { token, .. } => {
-                (token.tenant_id, token.client_id, token.user_id)
-            }
-            RefreshTokenCommit::UseExisting { authority, .. } => {
-                if input.mode != TokenIssuanceMode::Fresh {
-                    return Err(invalid("refresh cannot redeem a single-use grant"));
-                }
-                (authority.tenant_id, authority.client_id, authority.user_id)
-            }
-        };
-        if (tenant, client, user) != (input.tenant_id, input.client_id, input.user_id)
-            || refresh.contract().subject != input.subject
-        {
-            return Err(invalid("refresh owner does not match issuance"));
-        }
-        validate_refresh(refresh)?;
-    }
-    if let Some(source) = &input.native_sso_source
-        && (source.tenant_id != input.tenant_id
-            || Some(source.user_id) != input.user_id
-            || source.family_id.is_nil()
-            || source.source_client_id.is_empty()
-            || input.mode != TokenIssuanceMode::Fresh
-            || !matches!(
-                input.refresh_token,
-                Some(RefreshTokenCommit::IssueNew { .. })
-            ))
-    {
-        return Err(invalid("Native SSO source does not match issuance"));
-    }
-    Timestamp::new(input.access_token_expires_at, 0)
-        .map_err(|_| invalid("access-token expiry is not representable"))
-}
-
-fn validate_refresh(refresh: &RefreshTokenCommit) -> Result<(), RepositoryError> {
-    let contract = refresh.contract();
-    let audiences_valid =
-        |values: &[String]| !values.is_empty() && values.iter().all(|v| !v.trim().is_empty());
-    if !contract.authentication_context.is_well_formed()
-        || contract.subject.trim().is_empty()
-        || !audiences_valid(&contract.audiences)
-    {
-        return Err(invalid("refresh authentication contract is malformed"));
-    }
-    match refresh {
-        RefreshTokenCommit::IssueNew { token, contract } => {
-            if contract.authentication_context.version
-                != nazo_auth::RefreshTokenAuthenticationContext::CURRENT_VERSION
-                || token.rotated_from_id.is_some()
-                || token.lost_response_retry.is_some()
-                || token.audiences != contract.audiences
-            {
-                return Err(invalid("new refresh family does not preserve its grant"));
-            }
-        }
-        RefreshTokenCommit::UseExisting {
-            authority,
-            rotation,
-        } => {
-            if authority.family_id.is_nil()
-                || authority.member_id.is_nil()
-                || authority
-                    .id_token_sid
-                    .as_deref()
-                    .is_some_and(|s| s.trim().is_empty())
-                || !audiences_valid(&authority.current_audiences)
-                || !nazo_auth::is_subset(&authority.current_audiences, &contract.audiences)
-            {
-                return Err(invalid("refresh source authority is malformed"));
-            }
-            if let Some(token) = rotation
-                && (token.family_id != authority.family_id
-                    || token.tenant_id != authority.tenant_id
-                    || token.client_id != authority.client_id
-                    || token.user_id != authority.user_id
-                    || token.rotated_from_id != Some(authority.member_id)
-                    || !nazo_auth::is_subset(&token.audiences, &authority.current_audiences)
-                    || token.dpop_jkt != authority.dpop_jkt
-                    || token.mtls_x5t_s256 != authority.mtls_x5t_s256
-                    || token.client_attestation_jkt != authority.client_attestation_jkt)
-            {
-                return Err(invalid("refresh replacement does not preserve its source"));
-            }
-        }
-    }
-    if let Some(token) = refresh.token()
-        && (token.family_id.is_nil()
-            || token.member_id.is_nil()
-            || token.raw_token.is_empty()
-            || token
-                .id_token_sid
-                .as_deref()
-                .is_some_and(|s| s.trim().is_empty())
-            || !audiences_valid(&token.audiences)
-            || contract.authentication_context.auth_time > token.issued_at.as_second()
-            || token.expires_at <= token.issued_at)
-    {
-        return Err(invalid("refresh replacement is malformed"));
-    }
-    Ok(())
-}
-
-fn issuance_event(input: &CommitTokenIssuance) -> SecurityAuditEvent {
-    let refresh = input.refresh_token.as_ref();
-    SecurityAuditEvent {
-        event_id: input.issuance_id,
-        event_type: "token_issued".to_owned(),
-        event_category: "token_lifecycle".to_owned(),
-        payload: serde_json::json!({
-            "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION,
-            "tenant_id": input.tenant_id, "issuance_id": input.issuance_id,
-            "event_category": "token_lifecycle", "user_id": input.user_id,
-            "client_id": input.audit_fields.client_id, "subject_hash": input.audit_fields.subject_hash,
-            "scope": input.audit_fields.scope, "audience": input.audit_fields.audience,
-            "access_token_jti": input.access_token_jti,
-            "refresh_token_family_id": refresh.map(RefreshTokenCommit::family_id),
-            "rotated_from_id": refresh.and_then(RefreshTokenCommit::token).and_then(|token| token.rotated_from_id),
-        }),
-        occurred_at: Timestamp::now(),
-    }
-}
-
-fn reuse_event(input: &CommitTokenIssuance, token: &NewRefreshToken) -> SecurityAuditEvent {
-    SecurityAuditEvent {
-        event_id: Uuid::now_v7(),
-        event_type: "refresh_reuse_detected".to_owned(),
-        event_category: "token_replay".to_owned(),
-        payload: serde_json::json!({
-            "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION,
-            "tenant_id": input.tenant_id, "issuance_id": input.issuance_id,
-            "event_category": "token_replay", "client_id": input.audit_fields.client_id,
-            "token_family_id": token.family_id, "rotated_from_id": token.rotated_from_id,
-            "source_token_id": token.lost_response_retry.map(|retry| retry.original_id),
-        }),
-        occurred_at: Timestamp::now(),
-    }
 }
 
 fn compromise(
@@ -392,6 +200,24 @@ fn native_source(
         .then_some(family.expires_at.min(source.device_secret_expires_at)))
 }
 
+fn insert_current(tx: &Tx<'_>, token: &NewRefreshToken) -> Result<[u8; 32], RepositoryError> {
+    let digest = *blake3::hash(token.raw_token.as_bytes()).as_bytes();
+    let current = key(CURRENT, token.tenant_id, &digest);
+    if tx
+        .get_pinned_for_update(&current, true)
+        .map_err(map_error)?
+        .is_some()
+        || tx
+            .get_pinned(key(SPENT, token.tenant_id, &digest))
+            .map_err(map_error)?
+            .is_some()
+    {
+        return Err(RepositoryError::Conflict);
+    }
+    put(tx, &current, &token.family_id)?;
+    Ok(digest)
+}
+
 fn persist_refresh(
     tx: &Tx<'_>,
     input: &CommitTokenIssuance,
@@ -403,12 +229,12 @@ fn persist_refresh(
     let tenant = input.tenant_id;
     // Capacity mutations and rotations use the same scope before family order.
     // Unrelated principals/families never share this lock.
-    let scope = scope_key(tenant, input.client_id, input.user_id);
-    let scope_expiry = if refresh.token().is_some() {
-        tx.get_pinned_for_update(&scope, true)
-            .map_err(map_error)?
-            .map(|raw| crate::db::expiration(&raw))
-            .transpose()?
+    let scope = if let Some(user) = input.user_id
+        && refresh.token().is_some()
+    {
+        let scope = key(SCOPE, tenant, &joined(&input.client_id, user.as_bytes()));
+        let record = tx.get_pinned_for_update(&scope, true).map_err(map_error)?;
+        Some((scope, record))
     } else {
         None
     };
@@ -430,8 +256,11 @@ fn persist_refresh(
                 compromise(tx, tenant, family_id, &mut family)?;
                 return Ok((CommitTokenIssuanceResult::RotationConflict, native_deadline));
             }
-            let mut scope_ids: Vec<Uuid> = read_tx(tx, &scope, true)?.unwrap_or_default();
-            if token.user_id.is_some() {
+            if let Some((scope, record)) = scope {
+                let mut scope_ids: Vec<Uuid> = record
+                    .map(|raw| decode(&raw))
+                    .transpose()?
+                    .unwrap_or_default();
                 let mut active = Vec::with_capacity(scope_ids.len());
                 let mut scope_deadline = token.expires_at;
                 for id in scope_ids.drain(..) {
@@ -480,18 +309,7 @@ fn persist_refresh(
                 put_expiring(tx, &scope, &scope_ids, scope_deadline)?;
             }
             let contract_bytes = crate::db::encode(contract)?;
-            let digest = *blake3::hash(token.raw_token.as_bytes()).as_bytes();
-            if tx
-                .get_pinned_for_update(key(CURRENT, tenant, &digest), true)
-                .map_err(map_error)?
-                .is_some()
-                || tx
-                    .get_pinned(key(SPENT, tenant, &digest))
-                    .map_err(map_error)?
-                    .is_some()
-            {
-                return Err(RepositoryError::Conflict);
-            }
+            let digest = insert_current(tx, token)?;
             let family = Family {
                 client_id: token.client_id,
                 user_id: token.user_id,
@@ -511,7 +329,6 @@ fn persist_refresh(
             tx.put(key(CONTRACT, tenant, family_id.as_bytes()), contract_bytes)
                 .map_err(map_error)?;
             put_expiring(tx, &family_key, &family, family.expires_at)?;
-            put(tx, &key(CURRENT, tenant, &digest), &family_id)?;
             put(
                 tx,
                 &key(
@@ -583,29 +400,16 @@ fn persist_refresh(
                     .map(|raw| decode(&raw))
                     .transpose()?;
                 if !edge.is_some_and(|edge| {
-                    let elapsed = retry.retry_started_at.duration_since(edge.spent_at);
                     edge.family_id == family_id
                         && edge.member_id == retry.original_id
                         && edge.successor_member_id == authority.member_id
-                        && elapsed >= SignedDuration::ZERO
-                        && elapsed <= SignedDuration::from_secs(RETRY_SECONDS)
+                        && within_refresh_retry_window(edge.spent_at, retry.retry_started_at)
                 }) {
                     compromise(tx, tenant, family_id, &mut family)?;
                     return Ok((CommitTokenIssuanceResult::RotationConflict, native_deadline));
                 }
             }
-            let digest = *blake3::hash(token.raw_token.as_bytes()).as_bytes();
-            if tx
-                .get_pinned_for_update(key(CURRENT, tenant, &digest), true)
-                .map_err(map_error)?
-                .is_some()
-                || tx
-                    .get_pinned(key(SPENT, tenant, &digest))
-                    .map_err(map_error)?
-                    .is_some()
-            {
-                return Err(RepositoryError::Conflict);
-            }
+            let digest = insert_current(tx, token)?;
             let spent = Spent {
                 family_id,
                 member_id: family.member_id,
@@ -627,7 +431,6 @@ fn persist_refresh(
             )?;
             tx.delete(key(CURRENT, tenant, &family.digest))
                 .map_err(map_error)?;
-            put(tx, &key(CURRENT, tenant, &digest), &family_id)?;
             if let Some(limit) = nazo_auth::refresh_spent_proof_limit(
                 client_type,
                 family.dpop_jkt.as_deref(),
@@ -642,12 +445,12 @@ fn persist_refresh(
             family.expires_at = token.expires_at;
             family.id_token_sid.clone_from(&token.id_token_sid);
             put_expiring(tx, &family_key, &family, family.expires_at)?;
-            if family.user_id.is_some()
-                && scope_expiry.is_none_or(|expiry| expiry < family.expires_at.as_microsecond())
-            {
-                let ids: Vec<Uuid> = read_tx(tx, &scope, true)?
-                    .ok_or_else(|| invalid("refresh family has no scope index"))?;
-                put_expiring(tx, &scope, &ids, family.expires_at)?;
+            if let Some((scope, record)) = scope {
+                let record = record.ok_or_else(|| invalid("refresh family has no scope index"))?;
+                if crate::db::expiration(&record)? < family.expires_at.as_microsecond() {
+                    let ids: Vec<Uuid> = decode(&record)?;
+                    put_expiring(tx, &scope, &ids, family.expires_at)?;
+                }
             }
         }
     }
@@ -689,7 +492,7 @@ fn commit(
     store: &RocksDb,
     input: CommitTokenIssuance,
 ) -> Result<CommitTokenIssuanceResult, RepositoryError> {
-    let expiry = validate_input(&input)?;
+    let expiry = validate_commit_input(&input)?;
     let tx = store.transaction();
     let client: Option<ClientPrincipal> = read_tx(
         &tx,
@@ -705,11 +508,7 @@ fn commit(
         return Ok(CommitTokenIssuanceResult::ClientInactive);
     };
     if let Some(user) = input.user_id {
-        let principal: Option<Principal> = read_tx(
-            &tx,
-            &key(USER_PRINCIPAL, input.tenant_id, user.as_bytes()),
-            false,
-        )?;
+        let principal = read_principal_tx(&tx, input.tenant_id, user, false)?;
         if !principal.is_some_and(|p| {
             p.active && Some(p.authorization_epoch) == input.principal_state.user_epoch
         }) {
@@ -754,7 +553,7 @@ fn commit(
         CommitTokenIssuanceResult::RotationConflict => {
             append_in_tx(
                 &tx,
-                &reuse_event(
+                &refresh_reuse_audit_event(
                     &input,
                     input
                         .refresh_token
@@ -769,7 +568,7 @@ fn commit(
         result => return Ok(result),
     }
     if let Some(user) = input.user_id
-        && input.subject != user.to_string()
+        && requires_subject_binding(user, &input.subject)
     {
         let binding_key = key(SUBJECT, input.tenant_id, input.subject.as_bytes());
         // First binding takes the exclusive key directly; established owners
@@ -807,7 +606,7 @@ fn commit(
             retain_until,
         )?;
     }
-    append_in_tx(&tx, &issuance_event(&input))?;
+    append_in_tx(&tx, &token_issued_audit_event(&input))?;
     let now = Timestamp::now();
     match &input.mode {
         TokenIssuanceMode::SingleUse {
@@ -852,7 +651,7 @@ fn prepared_subject(
     let Some(principal) = principal.filter(|p| p.active && p.authorization_epoch >= 0) else {
         return Ok(None);
     };
-    let bound: Option<Uuid> = if subject == user.to_string() {
+    let bound: Option<Uuid> = if !requires_subject_binding(user, subject) {
         None
     } else {
         read_snapshot(snapshot, &key(SUBJECT, tenant, subject.as_bytes()))?
@@ -897,19 +696,14 @@ fn presentation(
     let mut successor = None;
     let presented = if let Some(spent) = spent {
         if retry.is_some_and(|(client, now)| {
-            let elapsed = now.duration_since(spent.spent_at);
             family.client_id == client
                 && (family.dpop_jkt.is_some() || family.mtls_x5t_s256.is_some())
                 && family.member_id == spent.successor_member_id
                 && family.active(now)
-                && elapsed >= SignedDuration::ZERO
-                && elapsed <= SignedDuration::from_secs(RETRY_SECONDS)
+                && within_refresh_retry_window(spent.spent_at, now)
         }) {
             // Only the eligible retry needs a second owned projection.
-            let current_family: Family =
-                read_snapshot(snapshot, &key(FAMILY, tenant, id.as_bytes()))?
-                    .ok_or_else(|| invalid("refresh family disappeared within snapshot"))?;
-            successor = Some(current_family.current(tenant, id, contract.clone()));
+            successor = Some(family.clone().current(tenant, id, contract.clone()));
         }
         let mut token = family.current(tenant, id, contract);
         token.id = spent.member_id;
@@ -941,70 +735,101 @@ fn presentation(
     }))
 }
 
+/// Own only the fields that cross into the blocking snapshot read.
 struct Lookup {
     tenant: Uuid,
     jti: [u8; 32],
     client: String,
     subject: String,
-    user_id: Option<String>,
-    subject_type: Option<String>,
-    client_epoch: Option<i64>,
-    user_epoch: Option<i64>,
+    principal: AccessTokenPrincipal,
 }
 
-fn revoked(snapshot: &Snapshot<'_>, input: &Lookup) -> Result<bool, RepositoryError> {
-    if read_snapshot::<Revocation>(snapshot, &key(REVOCATION, input.tenant, &input.jti))?.is_some()
-    {
-        return Ok(true);
-    }
-    let Some(client_epoch) = input.client_epoch else {
-        return Ok(input.user_epoch.is_some());
-    };
-    if client_epoch < 0 || input.user_epoch.is_some_and(|e| e < 0) {
-        return Ok(true);
-    }
-    let user_epoch = match (input.subject_type.as_deref(), input.user_epoch) {
-        (Some("client"), None) if input.user_id.is_none() => None,
-        (Some("user"), Some(epoch)) => Some(epoch),
-        _ => return Ok(true),
-    };
-    let client: Option<Uuid> = read_snapshot(
-        snapshot,
-        &key(CLIENT_PUBLIC_ID, input.tenant, input.client.as_bytes()),
-    )?;
-    let Some(client) = client else {
-        return Ok(true);
-    };
-    if !read_snapshot::<ClientPrincipal>(
-        snapshot,
-        &key(CLIENT_PRINCIPAL, input.tenant, client.as_bytes()),
-    )?
-    .is_some_and(|c| c.active && c.epoch == client_epoch)
-    {
-        return Ok(true);
-    }
-    if let Some(epoch) = user_epoch {
-        let user = match input.user_id.as_deref() {
-            Some(id) => match Uuid::parse_str(id) {
-                Ok(id) => Some(id),
-                Err(_) => return Ok(true),
+impl Lookup {
+    fn new(
+        tenant: Uuid,
+        jti: &str,
+        client: &str,
+        subject: &str,
+        principal: AccessTokenPrincipal,
+    ) -> Self {
+        Self {
+            tenant,
+            jti: *blake3::hash(jti.as_bytes()).as_bytes(),
+            client: client.to_owned(),
+            subject: if principal.user_id.is_none() {
+                subject.to_owned()
+            } else {
+                String::new()
             },
-            None => read_snapshot(
-                snapshot,
-                &key(SUBJECT, input.tenant, input.subject.as_bytes()),
-            )?,
-        };
-        let Some(user) = user else { return Ok(true) };
-        if !read_snapshot::<Principal>(
-            snapshot,
-            &key(USER_PRINCIPAL, input.tenant, user.as_bytes()),
-        )?
-        .is_some_and(|p| p.active && p.authorization_epoch == epoch)
-        {
-            return Ok(true);
+            principal,
         }
     }
-    Ok(false)
+
+    fn jti_revoked(&self, snapshot: &Snapshot<'_>) -> Result<bool, RepositoryError> {
+        Ok(snapshot
+            .get_pinned(key(REVOCATION, self.tenant, &self.jti))
+            .map_err(map_error)?
+            .is_some())
+    }
+
+    fn client(&self, snapshot: &Snapshot<'_>) -> Result<Option<ClientPrincipal>, RepositoryError> {
+        let Some(client) = read_snapshot::<Uuid>(
+            snapshot,
+            &key(CLIENT_PUBLIC_ID, self.tenant, self.client.as_bytes()),
+        )?
+        else {
+            return Ok(None);
+        };
+        let principal = read_snapshot::<ClientPrincipal>(
+            snapshot,
+            &key(CLIENT_PRINCIPAL, self.tenant, client.as_bytes()),
+        )?;
+        Ok(principal.filter(|p| {
+            self.principal
+                .client_epoch
+                .is_none_or(|epoch| p.active && p.epoch == epoch)
+        }))
+    }
+
+    fn active_user(&self, snapshot: &Snapshot<'_>) -> Result<Option<Uuid>, RepositoryError> {
+        let user = match self.principal.user_id {
+            Some(id) => id,
+            None => {
+                let Some(id) = read_snapshot::<Uuid>(
+                    snapshot,
+                    &key(SUBJECT, self.tenant, self.subject.as_bytes()),
+                )?
+                else {
+                    return Ok(None);
+                };
+                id
+            }
+        };
+        let principal = read_snapshot::<Principal>(
+            snapshot,
+            &key(USER_PRINCIPAL, self.tenant, user.as_bytes()),
+        )?;
+        Ok(principal
+            .is_some_and(|p| {
+                p.active
+                    && self
+                        .principal
+                        .user_epoch
+                        .is_none_or(|epoch| p.authorization_epoch == epoch)
+            })
+            .then_some(user))
+    }
+
+    fn revoked(&self, snapshot: &Snapshot<'_>) -> Result<bool, RepositoryError> {
+        if self.jti_revoked(snapshot)? {
+            return Ok(true);
+        }
+        if self.principal.client_epoch.is_none() {
+            return Ok(false);
+        }
+        Ok(self.client(snapshot)?.is_none()
+            || (self.principal.user_epoch.is_some() && self.active_user(snapshot)?.is_none()))
+    }
 }
 
 pub(crate) fn revoke_jti(
@@ -1164,7 +989,7 @@ impl TokenRepositoryPort for RocksDb {
                 .is_some_and(|c| c.active && c.epoch == epoch))
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1188,11 +1013,12 @@ impl TokenRepositoryPort for RocksDb {
                         .map(|p| p.map_or(0, |p| p.authorization_epoch))
                     })
                     .transpose()?;
-                let bound: Option<Uuid> = if user.is_some_and(|id| subject != id.to_string()) {
-                    read_snapshot(&snapshot, &key(SUBJECT, tenant, subject.as_bytes()))?
-                } else {
-                    None
-                };
+                let bound: Option<Uuid> =
+                    if user.is_some_and(|id| requires_subject_binding(id, &subject)) {
+                        read_snapshot(&snapshot, &key(SUBJECT, tenant, subject.as_bytes()))?
+                    } else {
+                        None
+                    };
                 if bound.is_some() && bound != user {
                     return Err(invalid("subject ownership collision"));
                 }
@@ -1203,7 +1029,7 @@ impl TokenRepositoryPort for RocksDb {
                 })
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1214,7 +1040,7 @@ impl TokenRepositoryPort for RocksDb {
         Box::pin(async move {
             self.run(move |store| commit(store, input))
                 .await
-                .map_err(token_error)
+                .map_err(map_repository_error)
         })
     }
 
@@ -1250,7 +1076,7 @@ impl TokenRepositoryPort for RocksDb {
                     .transpose()
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1259,70 +1085,42 @@ impl TokenRepositoryPort for RocksDb {
         tenant: Uuid,
         claims: &'a nazo_auth::Claims,
     ) -> TokenFuture<'a, Option<UserinfoSnapshot>> {
-        let claims = claims.clone();
         Box::pin(async move {
+            let Some(principal) = AccessTokenPrincipal::for_userinfo(tenant, claims) else {
+                return Ok(None);
+            };
+            let lookup = Lookup::new(
+                tenant,
+                &claims.jti,
+                &claims.client_id,
+                &claims.sub,
+                principal,
+            );
             self.run(move |store| {
-                if tenant.is_nil()
-                    || Uuid::parse_str(&claims.tenant_id).ok() != Some(tenant)
-                    || claims.subject_type != "user"
-                {
-                    return Ok(None);
-                }
-                let legacy = match (claims.client_epoch, claims.user_epoch) {
-                    (None, None) => true,
-                    (Some(c), Some(u)) if c >= 0 && u >= 0 => false,
-                    _ => return Ok(None),
-                };
                 let snapshot = store.db.snapshot();
-                let input = Lookup {
-                    tenant,
-                    jti: *blake3::hash(claims.jti.as_bytes()).as_bytes(),
-                    client: claims.client_id.clone(),
-                    subject: claims.sub.clone(),
-                    user_id: claims.user_id.clone(),
-                    subject_type: Some(claims.subject_type.clone()),
-                    client_epoch: claims.client_epoch,
-                    user_epoch: claims.user_epoch,
-                };
-                if revoked(&snapshot, &input)? {
+                if lookup.jti_revoked(&snapshot)? {
                     return Ok(None);
                 }
-                let user = match claims.user_id.as_deref().map(Uuid::parse_str) {
-                    Some(Ok(id)) => Some(id),
-                    Some(Err(_)) if !legacy => return Ok(None),
-                    _ => read_snapshot::<Uuid>(
-                        &snapshot,
-                        &key(SUBJECT, tenant, claims.sub.as_bytes()),
-                    )?,
-                };
-                let Some(user) = user else { return Ok(None) };
-                let Some(principal) = read_snapshot::<Principal>(
-                    &snapshot,
-                    &key(USER_PRINCIPAL, tenant, user.as_bytes()),
-                )?
-                .filter(|p| p.active) else {
-                    return Ok(None);
-                };
-                if !legacy && Some(principal.authorization_epoch) != claims.user_epoch {
+                let client = lookup.client(&snapshot)?;
+                if lookup.principal.client_epoch.is_some() && client.is_none() {
                     return Ok(None);
                 }
+                let Some(user) = lookup.active_user(&snapshot)? else {
+                    return Ok(None);
+                };
                 let subject = read_snapshot::<SubjectClaims>(
                     &snapshot,
                     &key(USER_CLAIMS, tenant, user.as_bytes()),
                 )?
                 .ok_or_else(|| invalid("active subject has no claims"))?;
-                let client_id: Option<Uuid> = read_snapshot(
-                    &snapshot,
-                    &key(CLIENT_PUBLIC_ID, tenant, claims.client_id.as_bytes()),
-                )?;
-                let client = client_id
-                    .map(|id| crate::clients::client_userinfo(&snapshot, tenant, id))
-                    .transpose()?
-                    .flatten();
+                let client = client
+                    .as_ref()
+                    .map(|p| crate::clients::client_userinfo(&snapshot, tenant, p))
+                    .transpose()?;
                 Ok(Some(UserinfoSnapshot { subject, client }))
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1338,7 +1136,7 @@ impl TokenRepositoryPort for RocksDb {
                     .map(|p| p.map(|p| p.presented))
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1362,7 +1160,7 @@ impl TokenRepositoryPort for RocksDb {
                 )
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1376,7 +1174,7 @@ impl TokenRepositoryPort for RocksDb {
         Box::pin(async move {
             self.run(move |store| prepared_subject(&store.db.snapshot(), tenant, user, &subject))
                 .await
-                .map_err(token_error)
+                .map_err(map_repository_error)
         })
     }
 
@@ -1391,7 +1189,7 @@ impl TokenRepositoryPort for RocksDb {
                 .then_some(user))
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1418,7 +1216,7 @@ impl TokenRepositoryPort for RocksDb {
                 .then_some(user))
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1443,7 +1241,7 @@ impl TokenRepositoryPort for RocksDb {
                 tx.commit().map_err(map_error)
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1452,20 +1250,25 @@ impl TokenRepositoryPort for RocksDb {
         tenant: Uuid,
         claims: &'a nazo_auth::Claims,
     ) -> TokenFuture<'a, bool> {
-        let input = Lookup {
-            tenant,
-            jti: *blake3::hash(claims.jti.as_bytes()).as_bytes(),
-            client: claims.client_id.clone(),
-            subject: claims.sub.clone(),
-            user_id: claims.user_id.clone(),
-            subject_type: Some(claims.subject_type.clone()),
-            client_epoch: claims.client_epoch,
-            user_epoch: claims.user_epoch,
-        };
         Box::pin(async move {
-            self.run(move |store| revoked(&store.db.snapshot(), &input))
+            let Some(principal) = AccessTokenPrincipal::parse(
+                Some(&claims.subject_type),
+                claims.user_id.as_deref(),
+                claims.client_epoch,
+                claims.user_epoch,
+            ) else {
+                return Ok(true);
+            };
+            let lookup = Lookup::new(
+                tenant,
+                &claims.jti,
+                &claims.client_id,
+                &claims.sub,
+                principal,
+            );
+            self.run(move |store| lookup.revoked(&store.db.snapshot()))
                 .await
-                .map_err(token_error)
+                .map_err(map_repository_error)
         })
     }
 
@@ -1483,7 +1286,7 @@ impl TokenRepositoryPort for RocksDb {
                 )
             })
             .await
-            .map_err(token_error)
+            .map_err(map_repository_error)
         })
     }
 
@@ -1496,32 +1299,49 @@ impl TokenRepositoryPort for RocksDb {
         let (tenant, client, digest, access) = (
             input.tenant_id,
             input.client_id,
-            *blake3::hash(input.raw_token.as_bytes()).as_bytes(),
+            blake3::hash(input.raw_token.as_bytes()),
             input.access_token,
         );
         let (public_id, source) = (public_id.to_owned(), source.to_owned());
         Box::pin(async move {
             self.run(move |store| {
-            let tx = store.transaction();
-            let updated = if let Some(access) = access {
-                revoke_jti(&tx, tenant, client, blake3::hash(access.jti.as_bytes()).as_bytes(), access.expires_at)?;
-                0
-            } else {
-                let family: Option<Uuid> = tx.get_pinned(key(CURRENT, tenant, &digest)).map_err(map_error)?.map(|raw| decode(&raw)).transpose()?;
-                let family = match family { Some(id) => Some(id), None => tx.get_pinned(key(SPENT, tenant, &digest)).map_err(map_error)?
-                    .map(|raw| decode::<Spent>(&raw)).transpose()?.map(|s| s.family_id) };
-                match family { Some(id) => revoke_family(&tx, tenant, client, id)?, None => 0 }
-            };
-            append_in_tx(&tx, &SecurityAuditEvent {
-                event_id: Uuid::now_v7(), event_type: "token_revoked".into(), event_category: "token_lifecycle".into(),
-                payload: serde_json::json!({ "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION,
-                    "event_category": "token_lifecycle", "tenant_id": tenant, "client_id": public_id,
-                    "token_hash": blake3::Hash::from_bytes(digest).to_hex().to_string(), "updated": updated, "source_ip_hash": source }),
-                occurred_at: Timestamp::now(),
-            })?;
-            tx.commit().map_err(map_error)?;
-            Ok(updated)
-        }).await.map_err(token_error)
+                let tx = store.transaction();
+                let updated = if let Some(access) = access {
+                    revoke_jti(
+                        &tx,
+                        tenant,
+                        client,
+                        blake3::hash(access.jti.as_bytes()).as_bytes(),
+                        access.expires_at,
+                    )?;
+                    0
+                } else {
+                    let current = tx
+                        .get_pinned(key(CURRENT, tenant, digest.as_bytes()))
+                        .map_err(map_error)?;
+                    let family = match current {
+                        Some(raw) => Some(decode(&raw)?),
+                        None => tx
+                            .get_pinned(key(SPENT, tenant, digest.as_bytes()))
+                            .map_err(map_error)?
+                            .map(|raw| decode::<Spent>(&raw))
+                            .transpose()?
+                            .map(|s| s.family_id),
+                    };
+                    match family {
+                        Some(id) => revoke_family(&tx, tenant, client, id)?,
+                        None => 0,
+                    }
+                };
+                append_in_tx(
+                    &tx,
+                    &token_revoked_audit_event(tenant, &public_id, digest, updated, &source),
+                )?;
+                tx.commit().map_err(map_error)?;
+                Ok(updated)
+            })
+            .await
+            .map_err(map_repository_error)
         })
     }
 }
@@ -1534,17 +1354,16 @@ impl AccessTokenRevocationLookup for RocksDb {
         Box::pin(async move {
             let tenant = Uuid::parse_str(input.tenant_id)
                 .map_err(|_| ProtectedResourceDependencyError::InvalidTenantBoundary)?;
-            let lookup = Lookup {
-                tenant,
-                jti: *blake3::hash(input.jti.as_bytes()).as_bytes(),
-                client: input.client_id.to_owned(),
-                subject: input.subject.to_owned(),
-                user_id: input.user_id.map(str::to_owned),
-                subject_type: input.subject_type.map(str::to_owned),
-                client_epoch: input.client_epoch,
-                user_epoch: input.user_epoch,
+            let Some(principal) = AccessTokenPrincipal::parse(
+                input.subject_type,
+                input.user_id,
+                input.client_epoch,
+                input.user_epoch,
+            ) else {
+                return Ok(true);
             };
-            self.run(move |store| revoked(&store.db.snapshot(), &lookup))
+            let lookup = Lookup::new(tenant, input.jti, input.client_id, input.subject, principal);
+            self.run(move |store| lookup.revoked(&store.db.snapshot()))
                 .await
                 .map_err(|_| ProtectedResourceDependencyError::RevocationLookupUnavailable)
         })

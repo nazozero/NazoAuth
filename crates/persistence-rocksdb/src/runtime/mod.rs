@@ -1,5 +1,4 @@
 //! Transactional module intent, observations and their immutable events.
-mod records;
 
 use futures_util::future::BoxFuture;
 use nazo_identity::ports::RepositoryError;
@@ -12,7 +11,11 @@ use crate::{
     RocksDb,
     db::{decode, key, map_error, put, read, read_snapshot, read_tx},
 };
-use records::{DesiredRow, EventRow, InstanceRow, bounded, invalid};
+use nazo_persistence::runtime_wire::{self, bounded, invalid};
+
+type DesiredRow = runtime_wire::Desired<{ i64::MAX }>;
+type EventRow = runtime_wire::Event<{ i64::MAX }>;
+type InstanceRow = runtime_wire::Instance<{ i64::MAX }>;
 
 const DESIRED: u8 = 0x80;
 const INSTANCE: u8 = 0x81;

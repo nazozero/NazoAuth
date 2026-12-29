@@ -26,7 +26,7 @@ use crate::{
 
 const TOKEN: u8 = 0xb0;
 const TOKEN_HASH: u8 = 0xb1;
-const EVENT: u8 = 0xb2;
+pub(crate) const EVENT: u8 = 0xb2;
 const EVENT_ORDER: u8 = 0xb3;
 const DISPOSITION: u8 = 0xb4;
 

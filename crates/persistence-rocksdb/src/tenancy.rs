@@ -7,7 +7,7 @@ use nazo_identity::{
     TenantProvisioningRequest, ports::RepositoryError,
 };
 use nazo_persistence::{TenantDirectoryStore, directory_control::*};
-use rocksdb::{Direction, IteratorMode, Transaction, TransactionDB};
+use rocksdb::{DBAccess, DBRawIteratorWithThreadMode, Transaction, TransactionDB};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -293,6 +293,31 @@ impl RocksDb {
     }
 }
 
+fn active_bindings(
+    mut rows: DBRawIteratorWithThreadMode<'_, impl DBAccess>,
+) -> Result<Vec<TenantDirectoryBinding>, RepositoryError> {
+    let mut tenants = Vec::new();
+    rows.seek([TENANT]);
+    while let Some((storage_key, value)) = rows.item()
+        && storage_key.first() == Some(&TENANT)
+    {
+        let record: TenantRecord = decode(value)?;
+        if record.active
+            && let Some(binding) = record.binding
+        {
+            validate_binding(&binding)?;
+            tenants.push(binding);
+        }
+        rows.next();
+    }
+    rows.status().map_err(map_error)?;
+    tenants.sort_unstable_by(|a, b| {
+        (&a.external_host, a.tenant.tenant_id.as_uuid())
+            .cmp(&(&b.external_host, b.tenant.tenant_id.as_uuid()))
+    });
+    Ok(tenants)
+}
+
 impl TenantDirectoryStore for RocksDb {
     fn current_revision(&self) -> BoxFuture<'_, Result<u64, RepositoryError>> {
         Box::pin(self.run(|db| Ok(read(&db.db, &revision_key())?.unwrap_or(0))))
@@ -302,24 +327,7 @@ impl TenantDirectoryStore for RocksDb {
         Box::pin(self.run(|db| {
             let snapshot = db.db.snapshot();
             let revision = read_snapshot(&snapshot, &revision_key())?.unwrap_or(0);
-            let mut tenants = Vec::new();
-            for row in snapshot.iterator(IteratorMode::From(&[TENANT], Direction::Forward)) {
-                let (storage_key, value) = row.map_err(map_error)?;
-                if storage_key.first() != Some(&TENANT) {
-                    break;
-                }
-                let record: TenantRecord = decode(&value)?;
-                if record.active
-                    && let Some(binding) = record.binding
-                {
-                    validate_binding(&binding)?;
-                    tenants.push(binding);
-                }
-            }
-            tenants.sort_by(|a, b| {
-                (&a.external_host, a.tenant.tenant_id.as_uuid())
-                    .cmp(&(&b.external_host, b.tenant.tenant_id.as_uuid()))
-            });
+            let tenants = active_bindings(snapshot.raw_iterator())?;
             Ok(TenantDirectorySnapshot { revision, tenants })
         }))
     }
@@ -378,24 +386,7 @@ fn apply_mutation(
             tenant_id,
         } => (*expected_revision, *tenant_id),
         DirectoryControlAction::Describe => {
-            let mut tenants = Vec::new();
-            for row in tx.iterator(IteratorMode::From(&[TENANT], Direction::Forward)) {
-                let (storage_key, value) = row.map_err(map_error)?;
-                if storage_key.first() != Some(&TENANT) {
-                    break;
-                }
-                let record: TenantRecord = decode(&value)?;
-                if record.active
-                    && let Some(binding) = record.binding
-                {
-                    validate_binding(&binding)?;
-                    tenants.push(binding);
-                }
-            }
-            tenants.sort_by(|a, b| {
-                (&a.external_host, a.tenant.tenant_id.as_uuid())
-                    .cmp(&(&b.external_host, b.tenant.tenant_id.as_uuid()))
-            });
+            let tenants = active_bindings(tx.raw_iterator())?;
             return Ok(DirectoryControlOutcome::Describe(
                 DirectoryDescribeOutcome { revision, tenants },
             ));

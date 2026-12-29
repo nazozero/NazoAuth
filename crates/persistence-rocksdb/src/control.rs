@@ -19,7 +19,7 @@ use crate::{
 const DEPLOYMENT: u8 = 0x66;
 const SLOT: u8 = 0x67;
 const KID: u8 = 0x68;
-const APPROVAL: u8 = 0x69;
+pub(crate) const APPROVAL: u8 = 0x69;
 const ROOT_HISTORY: u8 = 0x6a;
 const CHALLENGE: u8 = 0x6b;
 const ALLOCATION: u8 = 0x6c;

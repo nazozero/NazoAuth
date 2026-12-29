@@ -40,9 +40,7 @@ pub(crate) fn append_in_tx(
         .get("schema_version")
         .and_then(serde_json::Value::as_str)
         != Some(nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION)
-        || event.event_id.is_nil()
-        || !valid_identifier(&event.event_type)
-        || !valid_identifier(&event.event_category)
+        || !event.has_valid_identity()
     {
         return Err(RepositoryError::Consistency(
             "invalid security audit event".into(),
@@ -78,13 +76,6 @@ pub(crate) fn append_in_tx(
             occurred_at: event.occurred_at,
         },
     )
-}
-
-fn valid_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    chars.next().is_some_and(|first| first.is_ascii_lowercase())
-        && value.len() <= 64
-        && chars.all(|value| value.is_ascii_lowercase() || value.is_ascii_digit() || value == '_')
 }
 
 fn generic_event(event: &SecurityAuditEvent) -> Result<(), RepositoryError> {

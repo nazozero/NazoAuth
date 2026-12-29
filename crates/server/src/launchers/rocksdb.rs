@@ -12,13 +12,7 @@ use nazo_oauth_server::ports::persistence::ServerPersistenceBindings;
 use nazo_rocksdb::{RocksDb, RocksDbTenantResourceExecutor};
 
 async fn open(source: &ConfigSource) -> anyhow::Result<RocksDb> {
-    let path = source.persistent_path("DATABASE_URL", Some("runtime/rocksdb"))?;
-    if source
-        .get("DATABASE_URL")
-        .is_some_and(|value| value.contains("://"))
-    {
-        anyhow::bail!("nazoauth-rocksdb DATABASE_URL must name a local database directory");
-    }
+    let path = super::local_directory("DATABASE_URL", crate::config::database_url(source)?)?;
     Ok(tokio::task::spawn_blocking(move || RocksDb::open(path)).await??)
 }
 
@@ -26,10 +20,6 @@ async fn open(source: &ConfigSource) -> anyhow::Result<RocksDb> {
 pub struct RocksDbLauncher;
 
 impl PersistenceLauncher for RocksDbLauncher {
-    fn default_database_url(&self) -> &'static str {
-        "runtime/rocksdb"
-    }
-
     fn server_bindings<'a>(
         &'a self,
         source: &'a ConfigSource,
@@ -48,17 +38,7 @@ impl PersistenceLauncher for RocksDbLauncher {
                     "RocksDB does not support the independent audit-anchor-worker; AUDIT_ANCHOR_MODE must be disabled"
                 );
             }
-            let keys = crate::settings::mfa_totp_key_ring(source)?
-                .map(|ring| {
-                    let current =
-                        nazo_rocksdb::MfaTotpKey::new(ring.current().id(), *ring.current().key())?;
-                    let previous = ring
-                        .previous()
-                        .map(|key| nazo_rocksdb::MfaTotpKey::new(key.id(), *key.key()))
-                        .transpose()?;
-                    nazo_rocksdb::MfaTotpKeyRing::new(current, previous)
-                })
-                .transpose()?;
+            let keys = crate::settings::mfa_totp_key_ring(source)?;
             let db = open(source).await?.with_totp_key_ring(keys);
             db.activate_totp_key().await?;
             let db = Arc::new(db);

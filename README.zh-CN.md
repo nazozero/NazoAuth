@@ -4,7 +4,7 @@
   <p>
     <a href="https://github.com/nazozero/NazoAuth/actions/workflows/code-quality.yml"><img src="https://github.com/nazozero/NazoAuth/actions/workflows/code-quality.yml/badge.svg?branch=main" alt="代码质量"></a>
     <a href="https://github.com/nazozero/NazoAuth/releases"><img src="https://img.shields.io/github/v/release/nazozero/NazoAuth?label=release" alt="发布版本"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2563eb" alt="AGPL-3.0-or-later"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563eb" alt="Apache-2.0"></a>
   </p>
   <p>
     <a href="docs/operations/one-click-update.zh-CN.md">部署</a> ·
@@ -73,12 +73,15 @@ Implicit、Hybrid、密码授权、未签名 Request Object 和 CIBA push 不受
 ## 部署
 
 使用 [NazoAuthCtl](https://github.com/nazozero/NazoAuthCtl) 在本机或 SSH 主机上安装并管理正式版本。
-运行方式可选 Docker、Podman 或宿主机二进制。当前发行版使用 PostgreSQL、Valkey 适配器，
+运行方式可选 Docker、Podman 或宿主机二进制。受管安装使用 PostgreSQL、Valkey 适配器，
 部署前需要准备公网 HTTPS issuer、具有独立 runtime/lifecycle 角色的 PostgreSQL，以及 Valkey。
 
-单进程原生部署也可从源码构建可选的
-[`nazoauth-rocksdb` 可执行文件](docs/operations/rocksdb.md)，使用本地 RocksDB 目录保存持久状态，
-仍由 Valkey 保存临时安全状态。其数据库独占、离线运维及备份恢复边界见该指南。
+单机开发使用 [Compose](docs/operations/deployment.zh-CN.md#源码树开发沙箱) 时，默认启用
+PostgreSQL 和嵌入式 Nazo-State。容器重建后会复用命名卷中的状态。已有 Valkey 部署请同时
+加载 `compose.yml` 和 `compose.valkey.yml`，继续使用原有数据。
+
+单进程部署可在构建 `nazoauth` 时启用 [RocksDB 适配器](docs/operations/rocksdb.md)，
+将持久数据保存在本地目录。短期状态仍可独立选择嵌入式 Nazo-State 或远程 RESP。
 
 使用 Cloudflare D1 的 WASM 部署方式见
 [Cloudflare Workers 适配器指南](docs/operations/cloudflare-workers.md)和
@@ -160,11 +163,11 @@ https://auth.example.com/.well-known/openid-configuration
 flowchart TB
     Core["协议与身份核心"] --> Ports["持久化与状态接口"]
     PG["PostgreSQL 适配器"] -. 持久化 .-> Ports
-    VK["Valkey 适配器"] -. 短期状态 .-> Ports
+    KV["Nazo-State / RESP 适配器"] -. 短期状态 .-> Ports
 ~~~
 
-PostgreSQL、Valkey 是目前已经实现的适配器，并非核心架构必须依赖的存储。
-入口程序负责选择和装配它们，协议与业务 crate 不依赖对应驱动。
+原生服务端默认装配 PostgreSQL 和嵌入式 Nazo-State。多实例部署通过 `VALKEY_URL` 指定共享的独立 RESP 服务。
+协议与业务 crate 不依赖具体存储驱动。
 头像存储另有本地和 S3 兼容适配器。
 
 请求进入业务处理前，先完成租户选择。每个活跃租户拥有独立服务图和签名密钥生命周期。
@@ -199,5 +202,7 @@ cargo test --workspace --all-features --locked
 
 漏洞报告见 [SECURITY.md](SECURITY.md)。欢迎直接通过 Pull Request 贡献代码、测试和文档，无需 CLA；详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-项目使用 [AGPL-3.0-or-later](LICENSE) 许可证，遵守其条款即可商业使用，包括收费分发和提供服务。
-[商业许可](COMMERCIAL-LICENSE.md)须另行签署书面协议，且仅覆盖许可方拥有所需权利的内容。
+项目使用 [Apache License 2.0](LICENSE) 许可证，允许商业使用、闭源修改和再分发。
+请依照许可证保留适用的版权及归属声明，见 [NOTICE](NOTICE)。
+[商标使用政策](TRADEMARK.md)规范项目名称和标识的使用，不限制软件使用，也不强制界面展示品牌。
+历史发行版本保留其原有许可条款。

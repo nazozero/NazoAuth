@@ -5,7 +5,7 @@ use super::*;
 use crate::{MfaTotpKey, MfaTotpKeyRing};
 use nazo_auth::{
     AdminClientRepositoryPort, AdminGrantRepositoryPort, DynamicRegistrationClientStore,
-    DynamicRegistrationDependencyError,
+    DynamicRegistrationDependencyError, TokenRepositoryPort,
 };
 use nazo_identity::{
     OrganizationId, RealmId,
@@ -221,15 +221,45 @@ async fn client_authority_and_credentials_commit_with_audit_and_reject_stale_pol
         .client_name,
         "client"
     );
+    let mut claims: nazo_auth::Claims = serde_json::from_value(serde_json::json!({
+        "iss":"https://issuer.example", "subject_type":"user", "tenant_id": original.tenant_id,
+        "sub": actor.id(), "user_id": actor.id(), "client_id":"client",
+        "user_epoch": actor.principal.authorization_epoch, "client_epoch": 0, "scope":"openid",
+        "token_use":"access", "aud":"resource://default", "jti":"userinfo",
+        "iat":1, "nbf":1, "exp":301
+    }))
+    .unwrap();
+    let store = fixture.db();
+    let info = store
+        .userinfo_snapshot(original.tenant_id, &claims)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(info.client.unwrap().is_active);
+    assert_eq!(info.subject.subject, actor.user_id());
     assert!(
-        crate::clients::client_userinfo(
-            &fixture.db().db.snapshot(),
-            original.tenant_id,
-            original.id
-        )
-        .unwrap()
-        .unwrap()
-        .is_active
+        store
+            .userinfo_snapshot(other_context().tenant_id.as_uuid(), &claims)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    claims.client_epoch = Some(1);
+    assert!(
+        store
+            .userinfo_snapshot(original.tenant_id, &claims)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    claims.client_epoch = Some(0);
+    claims.user_epoch = Some(actor.principal.authorization_epoch + 1);
+    assert!(
+        store
+            .userinfo_snapshot(original.tenant_id, &claims)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

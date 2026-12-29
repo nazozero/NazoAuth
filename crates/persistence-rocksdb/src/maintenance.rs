@@ -1,41 +1,55 @@
 //! Expiry-ordered scans bound work by candidates, including stale index entries.
 
+use nazo_identity::ports::RepositoryError;
 use nazo_persistence::{
     CleanupBatchResult, CleanupScope, SecurityStateMaintenanceFuture, SecurityStateMaintenancePort,
 };
+use rocksdb::{Transaction, TransactionDB};
 
 use crate::{
-    RocksDb,
+    RocksDb, authorization, control,
     db::{EXPIRY, HISTORY_EXPIRY, expiration, map_error},
+    digital_credentials::{issuance, presentation},
+    logout, mfa, scim, tokens,
     users::corrupt,
 };
 
 const BATCH: usize = 512;
 
-fn count(result: &mut CleanupBatchResult, table: u8) {
-    match table {
-        0x47 => result.remembered_mfa_devices += 1,
-        0x50 => {
+fn remove_expired(
+    tx: &Transaction<'_, TransactionDB>,
+    key: &[u8],
+    raw: &[u8],
+    result: &mut CleanupBatchResult,
+) -> Result<(), RepositoryError> {
+    match key[0] {
+        mfa::REMEMBERED => result.remembered_mfa_devices += 1,
+        tokens::FAMILY => {
+            tokens::cleanup_family(tx, key, raw)?;
             result.refresh_tokens += 1;
             result.refresh_contracts += 1;
         }
-        0x53 => result.spent_refresh_proofs += 1,
-        0x57 => result.issuances += 1,
-        0x59 => result.revocations += 1,
-        0x69 | 0x6b => result.identity_approvals += 1,
-        0x85 => result.authorization_decisions += 1,
-        0x87 => result.device_authorization_decisions += 1,
-        0xa0 => result.logout_deliveries += 1,
-        0xb2 => result.scim_security_events += 1,
-        0xd0 => result.credential_offers += 1,
-        0xd3 => result.credential_access_grants += 1,
-        0xd5 => result.credential_nonces += 1,
-        0xd6 => result.deferred_credentials += 1,
-        0xd7 => result.credential_responses += 1,
-        0xd8 => result.credential_notifications += 1,
-        0xde => result.presentations += 1,
+        tokens::SPENT => result.spent_refresh_proofs += 1,
+        tokens::RECEIPT => result.issuances += 1,
+        tokens::REVOCATION => result.revocations += 1,
+        control::APPROVAL => result.identity_approvals += 1,
+        authorization::REQUEST => result.authorization_decisions += 1,
+        authorization::DEVICE => result.device_authorization_decisions += 1,
+        logout::DELIVERY => {
+            logout::cleanup(tx, raw)?;
+            result.logout_deliveries += 1;
+        }
+        scim::EVENT => result.scim_security_events += 1,
+        issuance::OFFER => result.credential_offers += 1,
+        issuance::ACCESS => result.credential_access_grants += 1,
+        issuance::NONCE => result.credential_nonces += 1,
+        issuance::DEFERRED => result.deferred_credentials += 1,
+        issuance::RESPONSE => result.credential_responses += 1,
+        issuance::NOTIFICATION => result.credential_notifications += 1,
+        presentation::TRANSACTION => result.presentations += 1,
         _ => {} // Secondary entries have independent, equally bounded expiry.
     }
+    tx.delete(key).map_err(map_error)
 }
 
 impl SecurityStateMaintenancePort for RocksDb {
@@ -57,12 +71,9 @@ impl SecurityStateMaintenancePort for RocksDb {
                         let mut iterator = store.db.raw_iterator();
                         iterator.seek([index]);
                         let mut candidates = Vec::with_capacity(BATCH);
-                        while iterator.valid()
-                            && iterator
-                                .key()
-                                .is_some_and(|key| key.first() == Some(&index))
+                        while let Some(key) = iterator.key()
+                            && key.first() == Some(&index)
                         {
-                            let key = iterator.key().expect("valid iterator");
                             let encoded: [u8; 8] = key
                                 .get(1..9)
                                 .and_then(|bytes| bytes.try_into().ok())
@@ -91,22 +102,13 @@ impl SecurityStateMaintenancePort for RocksDb {
                                 .get(9..)
                                 .filter(|key| !key.is_empty())
                                 .ok_or_else(|| corrupt("invalid expiry record key"))?;
+                            // A concurrent renewal may have replaced this candidate.
                             if let Some(raw) = tx
                                 .get_pinned_for_update(record_key, true)
                                 .map_err(map_error)?
+                                && expiration(&raw)? == expires
                             {
-                                // A concurrent renewal may have replaced this candidate.
-                                if expiration(&raw)? == expires {
-                                    match record_key[0] {
-                                        crate::tokens::FAMILY => {
-                                            crate::tokens::cleanup_family(&tx, record_key, &raw)?
-                                        }
-                                        0xa0 => crate::logout::cleanup(&tx, &raw)?,
-                                        _ => {}
-                                    }
-                                    tx.delete(record_key).map_err(map_error)?;
-                                    count(&mut result, record_key[0]);
-                                }
+                                remove_expired(&tx, record_key, &raw, &mut result)?;
                             }
                             tx.delete(index_key).map_err(map_error)?;
                         }

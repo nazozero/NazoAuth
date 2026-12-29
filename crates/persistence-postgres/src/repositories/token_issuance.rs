@@ -5,13 +5,15 @@ use diesel::{
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use jiff::Timestamp;
 use nazo_auth::{
-    CommitTokenIssuance, CommitTokenIssuanceResult, NewRefreshToken, RefreshToken,
-    RefreshTokenCommit, RefreshTokenPersistResult, SingleUseRedemption, TokenFuture,
-    TokenIssuanceMode, TokenPortError, TokenRepositoryPort, TokenRevocation, UserinfoClient,
-    UserinfoSnapshot,
+    CommitTokenIssuance, CommitTokenIssuanceResult, RefreshToken, RefreshTokenCommit,
+    RefreshTokenPersistResult, SingleUseRedemption, TokenFuture, TokenIssuanceMode, TokenPortError,
+    TokenRepositoryPort, TokenRevocation, UserinfoClient, UserinfoSnapshot,
 };
 use nazo_identity::{TenantId, UserId, ports::RepositoryError};
-use nazo_persistence::SecurityAuditEvent;
+use nazo_persistence::tokens::{
+    AccessTokenPrincipal, map_repository_error, refresh_reuse_audit_event,
+    token_issued_audit_event, validate_commit_input,
+};
 use nazo_resource_server::MAX_ACCESS_TOKEN_CLOCK_SKEW_SECONDS;
 use uuid::Uuid;
 
@@ -260,25 +262,13 @@ impl TokenIssuanceRepository {
         tenant_id: Uuid,
         verified_claims: &nazo_auth::Claims,
     ) -> Result<Option<UserinfoSnapshot>, RepositoryError> {
-        if tenant_id.is_nil()
-            || Uuid::parse_str(&verified_claims.tenant_id).ok() != Some(tenant_id)
-            || verified_claims.subject_type != "user"
-        {
+        let Some(principal) = AccessTokenPrincipal::for_userinfo(tenant_id, verified_claims) else {
             return Ok(None);
-        }
-        let legacy = match (verified_claims.client_epoch, verified_claims.user_epoch) {
-            (None, None) => true,
-            (Some(client), Some(user)) if client >= 0 && user >= 0 => false,
-            _ => return Ok(None),
         };
-        let user_id = match verified_claims.user_id.as_deref().map(Uuid::parse_str) {
-            Some(Ok(user_id)) => Some(user_id),
-            Some(Err(_)) if !legacy => return Ok(None),
-            _ => None,
-        };
+        let legacy = principal.client_epoch.is_none();
         let owner = UserinfoSubjectId {
             tenant_id,
-            user_id,
+            user_id: principal.user_id,
             subject: &verified_claims.sub,
             jti: &verified_claims.jti,
             legacy,
@@ -312,12 +302,12 @@ impl TokenIssuanceRepository {
                         .and(
                             oauth_clients::access_token_epoch
                                 .nullable()
-                                .eq(verified_claims.client_epoch),
+                                .eq(principal.client_epoch),
                         )
                         .and(
                             users::access_token_epoch
                                 .nullable()
-                                .eq(verified_claims.user_epoch),
+                                .eq(principal.user_epoch),
                         )),
             )
             .select((
@@ -456,150 +446,6 @@ async fn fence_native_sso_source(
         Ok(())
     } else {
         Err(CommitTransactionError::NativeSsoSourceUnavailable)
-    }
-}
-
-fn validate_commit_input(input: &CommitTokenIssuance) -> Result<Timestamp, RepositoryError> {
-    if input.issuance_id.is_nil()
-        || input.tenant_id.is_nil()
-        || input.client_id.is_nil()
-        || input.access_token_jti.trim().is_empty()
-        || input.subject.is_empty()
-        || input.subject.chars().count() > 255
-        || input.principal_state.client_epoch < 0
-        || input
-            .principal_state
-            .user_epoch
-            .is_some_and(|epoch| epoch < 0)
-        || input.principal_state.user_epoch.is_some() != input.user_id.is_some()
-    {
-        return Err(RepositoryError::Consistency(
-            "token issuance commit input is malformed".to_owned(),
-        ));
-    }
-    if let TokenIssuanceMode::SingleUse { grant_key, .. }
-    | TokenIssuanceMode::AuthorizationCode {
-        code_identity: grant_key,
-        ..
-    } = &input.mode
-        && grant_key.trim().is_empty()
-    {
-        return Err(RepositoryError::Consistency(
-            "single-use token issuance grant key is empty".to_owned(),
-        ));
-    }
-    if let TokenIssuanceMode::SingleUse { grant_key, .. } = &input.mode
-        && grant_key.starts_with("authorization_code:")
-    {
-        return Err(RepositoryError::Consistency(
-            "authorization codes require the code identity and holder contract".to_owned(),
-        ));
-    }
-    if let TokenIssuanceMode::AuthorizationCode { code_identity, .. } = &input.mode
-        && !code_identity.starts_with("authorization_code:v2:")
-    {
-        return Err(RepositoryError::Consistency(
-            "authorization code identity is malformed".to_owned(),
-        ));
-    }
-    let expected_authorization_id = input
-        .refresh_token
-        .as_ref()
-        .map(RefreshTokenCommit::family_id)
-        .unwrap_or(input.issuance_id);
-    if input
-        .authorization_id
-        .is_some_and(|id| id != expected_authorization_id)
-    {
-        return Err(RepositoryError::Consistency(
-            "authorization reference does not match issuance source".to_owned(),
-        ));
-    }
-    if let Some(refresh) = input.refresh_token.as_ref() {
-        let (tenant_id, client_id, user_id) = match refresh {
-            RefreshTokenCommit::IssueNew { token, .. } => {
-                (token.tenant_id, token.client_id, token.user_id)
-            }
-            RefreshTokenCommit::UseExisting { authority, .. } => {
-                if !matches!(input.mode, TokenIssuanceMode::Fresh) {
-                    return Err(RepositoryError::Consistency(
-                        "refresh source cannot also redeem a single-use grant".to_owned(),
-                    ));
-                }
-                (authority.tenant_id, authority.client_id, authority.user_id)
-            }
-        };
-        if tenant_id != input.tenant_id
-            || client_id != input.client_id
-            || user_id != input.user_id
-            || refresh.contract().subject != input.subject
-        {
-            return Err(RepositoryError::Consistency(
-                "refresh token owner or subject does not match token issuance".to_owned(),
-            ));
-        }
-    }
-    if let Some(source) = input.native_sso_source.as_ref()
-        && (source.tenant_id != input.tenant_id
-            || Some(source.user_id) != input.user_id
-            || source.family_id.is_nil()
-            || source.source_client_id.is_empty()
-            || !matches!(input.mode, TokenIssuanceMode::Fresh)
-            || !matches!(
-                input.refresh_token,
-                Some(RefreshTokenCommit::IssueNew { .. })
-            ))
-    {
-        return Err(RepositoryError::Consistency(
-            "Native SSO source fence does not match destination issuance".to_owned(),
-        ));
-    }
-    Timestamp::new(input.access_token_expires_at, 0).map_err(|_| {
-        RepositoryError::Consistency("token issuance access-token expiry is invalid".to_owned())
-    })
-}
-
-/// One durable audit event per committed issuance. A rotation is the same
-/// logical operation, so its `rotated_from_id` fact rides on this event
-/// instead of producing a second ledger row — the two facts share the
-/// issuance identity and transaction either way.
-fn token_issued_audit_event(
-    input: &CommitTokenIssuance,
-    refresh: Option<&RefreshTokenCommit>,
-) -> SecurityAuditEvent {
-    SecurityAuditEvent {
-        // One identity for the operation and its required event; the pending
-        // audit key rejects duplicates while present. Fresh has no generic
-        // replay contract or permanent per-token uniqueness record.
-        event_id: input.issuance_id,
-        event_type: "token_issued".to_owned(),
-        event_category: "token_lifecycle".to_owned(),
-        payload: serde_json::json!({
-            "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION, "tenant_id": input.tenant_id, "issuance_id": input.issuance_id,
-            "event_category": "token_lifecycle", "user_id": input.user_id,
-            "client_id": input.audit_fields.client_id, "subject_hash": input.audit_fields.subject_hash, "scope": input.audit_fields.scope,
-            "audience": input.audit_fields.audience, "access_token_jti": input.access_token_jti,
-            "refresh_token_family_id": refresh.map(RefreshTokenCommit::family_id),
-            "rotated_from_id": refresh.and_then(RefreshTokenCommit::token).and_then(|token| token.rotated_from_id),
-        }),
-        occurred_at: Timestamp::now(),
-    }
-}
-fn refresh_reuse_audit_event(
-    input: &CommitTokenIssuance,
-    refresh: &NewRefreshToken,
-) -> SecurityAuditEvent {
-    SecurityAuditEvent {
-        event_id: Uuid::now_v7(),
-        event_type: "refresh_reuse_detected".to_owned(),
-        event_category: "token_replay".to_owned(),
-        payload: serde_json::json!({
-            "schema_version": nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION, "tenant_id": input.tenant_id, "issuance_id": input.issuance_id,
-            "event_category": "token_replay",
-            "client_id": input.audit_fields.client_id, "token_family_id": refresh.family_id, "rotated_from_id": refresh.rotated_from_id,
-            "source_token_id": refresh.lost_response_retry.map(|retry| retry.original_id),
-        }),
-        occurred_at: Timestamp::now(),
     }
 }
 
@@ -895,7 +741,7 @@ impl TokenRepositoryPort for TokenIssuanceRepository {
                                 }
                                 append_fresh_security_audit_on_connection(
                                     connection,
-                                    &token_issued_audit_event(&input, input.refresh_token.as_ref()),
+                                    &token_issued_audit_event(&input),
                                 )
                                 .await?;
                                 Ok(CommitTokenIssuanceResult::Committed)
@@ -1165,15 +1011,6 @@ impl TokenRepositoryPort for TokenIssuanceRepository {
                 .await
                 .map_err(map_repository_error)
         })
-    }
-}
-
-fn map_repository_error(error: RepositoryError) -> TokenPortError {
-    match error {
-        RepositoryError::Unavailable => TokenPortError::Unavailable,
-        RepositoryError::Conflict | RepositoryError::AlreadyProcessed => TokenPortError::Conflict,
-        RepositoryError::Consistency(_) => TokenPortError::CorruptData,
-        RepositoryError::NotFound | RepositoryError::Unexpected(_) => TokenPortError::Unexpected,
     }
 }
 

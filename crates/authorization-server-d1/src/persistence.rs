@@ -5,6 +5,7 @@ use nazo_identity::{
     PublicAccount, SubjectClaims, TenantId, UserId,
     ports::{RepositoryError, RepositoryFuture},
 };
+use nazo_persistence::authorization::{bind_decision_audit_payload, validate_decision_input};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -505,26 +506,7 @@ impl D1Provider {
         mut input: nazo_auth::AuthorizationDecisionCommit,
     ) -> Result<nazo_auth::AuthorizationDecisionCommitResult, AuthorizationPortError> {
         use nazo_auth::{AuthorizationDecisionCommitResult as Result, AuthorizationDecisionKind};
-        self.require_tenant(input.tenant_id)?;
-        if input.tenant_id.is_nil()
-            || input.user_id.is_nil()
-            || input.user_epoch < 0
-            || input.event_id.is_nil()
-            || input.request_id.is_empty()
-            || input.request_id.len() > 512
-            || input.client_id.is_empty()
-            || input.client_id.len() > 512
-            || input
-                .pushed_request_uri
-                .as_ref()
-                .is_some_and(|uri| uri.is_empty() || uri.len() > 1024)
-            || input.retain_until < input.valid_until
-            || input.retain_until < input.occurred_at
-            || !input.audit_fields.is_object()
-            || !input.authorization_details.is_array()
-        {
-            return Err(AuthorizationPortError::CorruptData);
-        }
+        validate_decision_input(&input, self.tenant_id)?;
         #[derive(Deserialize)]
         struct ClientIdentity {
             id: Uuid,
@@ -559,68 +541,9 @@ impl D1Provider {
             None
         };
         let event = input.event_id.to_string();
-        let request_hash = digest(&input.request_id);
-        let par_hash = input.pushed_request_uri.as_deref().map(digest);
-        if let Some(fields) = input.audit_fields.as_object_mut() {
-            // The persistence owner binds identity and outcome to the accepted
-            // command. Only the shared application's non-secret evidence may
-            // accompany it; arbitrary caller fields never enter the ledger.
-            fields.retain(|key, _| {
-                matches!(
-                    key.as_str(),
-                    "source_ip_hash"
-                        | "pushed_request_digest"
-                        | "code_id"
-                        | "code_hash"
-                        | "code_payload_digest"
-                )
-            });
-            fields.insert(
-                "schema_version".into(),
-                json!(nazo_persistence::SECURITY_AUDIT_SCHEMA_VERSION),
-            );
-            fields.insert("event_category".into(), json!("authorization"));
-            fields.insert("tenant_id".into(), json!(input.tenant_id));
-            fields.insert("user_id".into(), json!(input.user_id));
-            fields.insert("client_id".into(), json!(input.client_id));
-            fields.insert("decision".into(), json!(input.decision.as_str()));
-            fields.insert("scope".into(), json!(input.scopes.join(" ")));
-            fields.insert("valid_until".into(), json!(input.valid_until.to_string()));
-            fields.insert("retain_until".into(), json!(input.retain_until.to_string()));
-            fields.insert("request_id_hash".into(), json!(request_hash));
-            let resource_digest = (!input.resource_indicators.is_empty()).then(|| {
-                let mut hasher = blake3::Hasher::new();
-                for (index, resource) in input.resource_indicators.iter().enumerate() {
-                    if index > 0 {
-                        hasher.update(b"\x1f");
-                    }
-                    hasher.update(resource.as_bytes());
-                }
-                hasher.finalize().to_hex().to_string()
-            });
-            let details_digest = input
-                .authorization_details
-                .as_array()
-                .filter(|details| !details.is_empty())
-                .map(|_| {
-                    let mut hasher = blake3::Hasher::new();
-                    serde_json::to_writer(&mut hasher, &input.authorization_details)
-                        .map_err(|_| AuthorizationPortError::CorruptData)?;
-                    Ok::<_, AuthorizationPortError>(hasher.finalize().to_hex().to_string())
-                })
-                .transpose()?;
-            for (key, value) in [
-                ("pushed_request_uri_hash", par_hash.clone()),
-                ("resource_digest", resource_digest),
-                ("authorization_details_digest", details_digest),
-            ] {
-                if let Some(value) = value {
-                    fields.insert(key.into(), json!(value));
-                } else {
-                    fields.remove(key);
-                }
-            }
-        }
+        bind_decision_audit_payload(&mut input)?;
+        let request_hash = &input.audit_fields["request_id_hash"];
+        let par_hash = input.audit_fields.get("pushed_request_uri_hash");
         let audit_payload = encode(&input.audit_fields)?;
         let approve = input.decision == AuthorizationDecisionKind::Approve;
         let params = vec![

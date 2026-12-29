@@ -1,3 +1,6 @@
+//! Runtime module JSON shared by the embedded and Worker stores.
+//! Each adapter supplies its largest exactly representable signed integer.
+
 use std::time::Duration;
 
 use nazo_identity::ports::RepositoryError;
@@ -6,22 +9,20 @@ use nazo_runtime_modules::{
     ModuleEventState, ModuleEventType, ModuleId, ModuleRevision, ModuleState,
 };
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
-pub(super) const MAX_EXACT_INTEGER: i64 = i64::MAX;
-
-pub(super) fn invalid(message: &str) -> RepositoryError {
+pub fn invalid(message: &str) -> RepositoryError {
     RepositoryError::Consistency(message.to_owned())
 }
 
-pub(super) fn revision(value: ModuleRevision) -> Result<i64, RepositoryError> {
+pub fn revision<const MAX: i64>(value: ModuleRevision) -> Result<i64, RepositoryError> {
     i64::try_from(value.get())
         .ok()
-        .filter(|value| (0..=MAX_EXACT_INTEGER).contains(value))
-        .ok_or_else(|| invalid("runtime revision exceeds the database range"))
+        .filter(|value| (0..=MAX).contains(value))
+        .ok_or_else(|| invalid("runtime revision exceeds the exact database range"))
 }
 
-pub(super) fn time(value: SystemTime) -> Result<i64, RepositoryError> {
+fn time<const MAX: i64>(value: SystemTime) -> Result<i64, RepositoryError> {
     let value = match value.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_micros()).ok(),
         Err(error) => i64::try_from(error.duration().as_micros())
@@ -29,12 +30,12 @@ pub(super) fn time(value: SystemTime) -> Result<i64, RepositoryError> {
             .and_then(i64::checked_neg),
     };
     value
-        .filter(|value| (-MAX_EXACT_INTEGER..=MAX_EXACT_INTEGER).contains(value))
-        .ok_or_else(|| invalid("runtime timestamp exceeds the database range"))
+        .filter(|value| (-MAX..=MAX).contains(value))
+        .ok_or_else(|| invalid("runtime timestamp exceeds the exact database range"))
 }
 
-fn stored_time(value: i64) -> Result<SystemTime, RepositoryError> {
-    if !(-MAX_EXACT_INTEGER..=MAX_EXACT_INTEGER).contains(&value) {
+fn stored_time<const MAX: i64>(value: i64) -> Result<SystemTime, RepositoryError> {
+    if !(-MAX..=MAX).contains(&value) {
         return Err(invalid("runtime timestamp is invalid"));
     }
     let duration = Duration::from_micros(value.unsigned_abs());
@@ -46,8 +47,8 @@ fn stored_time(value: i64) -> Result<SystemTime, RepositoryError> {
     .ok_or_else(|| invalid("runtime timestamp is invalid"))
 }
 
-fn stored_revision(value: i64) -> Result<ModuleRevision, RepositoryError> {
-    if !(0..=MAX_EXACT_INTEGER).contains(&value) {
+fn stored_revision<const MAX: i64>(value: i64) -> Result<ModuleRevision, RepositoryError> {
+    if !(0..=MAX).contains(&value) {
         return Err(invalid("runtime revision is invalid"));
     }
     Ok(ModuleRevision::new(value as u64))
@@ -63,7 +64,7 @@ fn optional_id(value: Option<&str>) -> Result<Option<String>, RepositoryError> {
         .transpose()
 }
 
-pub(super) fn bounded(value: &str, limit: usize, label: &str) -> Result<(), RepositoryError> {
+pub fn bounded(value: &str, limit: usize, label: &str) -> Result<(), RepositoryError> {
     let length = value.chars().count();
     if value.trim().is_empty() || length > limit {
         return Err(invalid(label));
@@ -79,7 +80,7 @@ fn optional_text(value: Option<&str>, limit: usize) -> Result<(), RepositoryErro
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct DesiredRow {
+pub struct Desired<const MAX: i64> {
     pub module_id: ModuleId,
     pub mode: DesiredMode,
     pub revision: i64,
@@ -88,16 +89,19 @@ pub(super) struct DesiredRow {
     pub updated_at: i64,
 }
 
-impl DesiredRow {
+impl<const MAX: i64> Desired<MAX> {
     pub fn from_record(value: &DesiredStateRecord) -> Result<Self, RepositoryError> {
+        if value.revision.get() == 0 {
+            return Err(invalid("runtime desired revision must be positive"));
+        }
         optional_text(value.reason.as_deref(), 500)?;
         Ok(Self {
             module_id: value.module_id,
             mode: value.mode,
-            revision: revision(value.revision)?,
+            revision: revision::<MAX>(value.revision)?,
             actor_id: optional_id(value.actor_id.as_deref())?,
             reason: value.reason.clone(),
-            updated_at: time(value.updated_at)?,
+            updated_at: time::<MAX>(value.updated_at)?,
         })
     }
 
@@ -109,16 +113,16 @@ impl DesiredRow {
         Ok(DesiredStateRecord {
             module_id: self.module_id,
             mode: self.mode,
-            revision: stored_revision(self.revision)?,
+            revision: stored_revision::<MAX>(self.revision)?,
             actor_id: optional_id(self.actor_id.as_deref())?,
             reason: self.reason,
-            updated_at: stored_time(self.updated_at)?,
+            updated_at: stored_time::<MAX>(self.updated_at)?,
         })
     }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct InstanceRow {
+pub struct Instance<const MAX: i64> {
     pub instance_id: String,
     pub module_id: ModuleId,
     pub state: ModuleState,
@@ -129,28 +133,34 @@ pub(super) struct InstanceRow {
     pub updated_at: i64,
 }
 
-impl InstanceRow {
-    pub fn from_record(value: &InstanceStateRecord) -> Result<Self, RepositoryError> {
+impl<const MAX: i64> Instance<MAX> {
+    fn validate(value: &InstanceStateRecord) -> Result<(), RepositoryError> {
         bounded(
             &value.instance_id,
             255,
             "runtime instance id is out of bounds",
         )?;
         optional_text(value.error_code.as_deref(), 128)?;
-        let transition_revision = revision(value.transition_revision)?;
-        let applied_revision = value.applied_revision.map(revision).transpose()?;
-        if applied_revision.is_some_and(|applied| applied > transition_revision) {
+        if value
+            .applied_revision
+            .is_some_and(|r| r > value.transition_revision)
+        {
             return Err(invalid("runtime applied revision is invalid"));
         }
+        Ok(())
+    }
+
+    pub fn from_record(value: &InstanceStateRecord) -> Result<Self, RepositoryError> {
+        Self::validate(value)?;
         Ok(Self {
             instance_id: value.instance_id.clone(),
             module_id: value.module_id,
             state: value.state,
-            transition_revision,
-            applied_revision,
-            drain_deadline: value.drain_deadline.map(time).transpose()?,
+            transition_revision: revision::<MAX>(value.transition_revision)?,
+            applied_revision: value.applied_revision.map(revision::<MAX>).transpose()?,
+            drain_deadline: value.drain_deadline.map(time::<MAX>).transpose()?,
             error_code: value.error_code.clone(),
-            updated_at: time(value.updated_at)?,
+            updated_at: time::<MAX>(value.updated_at)?,
         })
     }
 
@@ -159,19 +169,22 @@ impl InstanceRow {
             instance_id: self.instance_id,
             module_id: self.module_id,
             state: self.state,
-            transition_revision: stored_revision(self.transition_revision)?,
-            applied_revision: self.applied_revision.map(stored_revision).transpose()?,
-            drain_deadline: self.drain_deadline.map(stored_time).transpose()?,
+            transition_revision: stored_revision::<MAX>(self.transition_revision)?,
+            applied_revision: self
+                .applied_revision
+                .map(stored_revision::<MAX>)
+                .transpose()?,
+            drain_deadline: self.drain_deadline.map(stored_time::<MAX>).transpose()?,
             error_code: self.error_code,
-            updated_at: stored_time(self.updated_at)?,
+            updated_at: stored_time::<MAX>(self.updated_at)?,
         };
-        Self::from_record(&record)?;
+        Self::validate(&record)?;
         Ok(record)
     }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct EventRow {
+pub struct Event<const MAX: i64> {
     pub event_id: String,
     pub module_id: ModuleId,
     pub event_type: String,
@@ -185,25 +198,36 @@ pub(super) struct EventRow {
     pub occurred_at: i64,
 }
 
-impl EventRow {
+impl<const MAX: i64> Event<MAX> {
     pub fn from_record(value: &ModuleEventRecord) -> Result<Self, RepositoryError> {
-        let row = Self {
+        optional_text(value.instance_id.as_deref(), 255)?;
+        optional_text(value.reason.as_deref(), 500)?;
+        optional_text(value.outcome_code.as_deref(), 128)?;
+        if [value.before, value.after]
+            .into_iter()
+            .flatten()
+            .any(|state| {
+                matches!(state, ModuleEventState::Desired(_))
+                    != (value.event_type == ModuleEventType::DesiredStateChanged)
+            })
+        {
+            return Err(invalid("runtime state does not match event kind"));
+        }
+        Ok(Self {
             event_id: uuid::Uuid::parse_str(&value.event_id)
                 .map_err(|_| invalid("runtime event id is invalid"))?
                 .to_string(),
             module_id: value.module_id,
             event_type: event_type(value.event_type).to_owned(),
-            revision: revision(value.revision)?,
+            revision: revision::<MAX>(value.revision)?,
             instance_id: value.instance_id.clone(),
             actor_id: optional_id(value.actor_id.as_deref())?,
             reason: value.reason.clone(),
             before_state: value.before.map(event_state).map(str::to_owned),
             after_state: value.after.map(event_state).map(str::to_owned),
             outcome_code: value.outcome_code.clone(),
-            occurred_at: time(value.occurred_at)?,
-        };
-        row.clone().into_record()?;
-        Ok(row)
+            occurred_at: time::<MAX>(value.occurred_at)?,
+        })
     }
 
     pub fn into_record(self) -> Result<ModuleEventRecord, RepositoryError> {
@@ -220,7 +244,7 @@ impl EventRow {
                 .to_string(),
             module_id: self.module_id,
             event_type,
-            revision: stored_revision(self.revision)?,
+            revision: stored_revision::<MAX>(self.revision)?,
             instance_id: self.instance_id,
             actor_id: optional_id(self.actor_id.as_deref())?,
             reason: self.reason,
@@ -235,12 +259,12 @@ impl EventRow {
                 .map(|state| parse_event_state(event_type, state))
                 .transpose()?,
             outcome_code: self.outcome_code,
-            occurred_at: stored_time(self.occurred_at)?,
+            occurred_at: stored_time::<MAX>(self.occurred_at)?,
         })
     }
 }
 
-pub(super) const fn event_type(value: ModuleEventType) -> &'static str {
+const fn event_type(value: ModuleEventType) -> &'static str {
     match value {
         ModuleEventType::DesiredStateChanged => "desired_state_changed",
         ModuleEventType::TransitionStarted => "transition_started",
@@ -277,7 +301,9 @@ fn parse_event_state(
             _ => return Err(invalid("runtime desired event state is invalid")),
         }));
     }
-    serde_json::from_value::<ModuleState>(serde_json::Value::String(value.to_owned()))
-        .map(ModuleEventState::Actual)
-        .map_err(|_| invalid("runtime actual event state is invalid"))
+    ModuleState::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value),
+    )
+    .map(ModuleEventState::Actual)
+    .map_err(|_| invalid("runtime actual event state is invalid"))
 }

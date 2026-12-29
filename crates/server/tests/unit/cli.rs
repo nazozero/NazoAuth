@@ -1,57 +1,12 @@
 use super::*;
 
-struct UnusedLauncher;
-
-impl PersistenceLauncher for UnusedLauncher {
-    fn default_database_url(&self) -> &'static str {
-        "adapter://unused"
-    }
-
-    fn server_bindings<'a>(
-        &'a self,
-        _config: &'a ConfigSource,
-    ) -> LauncherFuture<'a, crate::bootstrap::ServerPersistence> {
-        unreachable!("help and release identity do not initialize persistence")
-    }
-
-    fn operator_persistence<'a>(
-        &'a self,
-        _config: &'a ConfigSource,
-    ) -> LauncherFuture<'a, Arc<dyn crate::operator_task::OperatorPersistence>> {
-        unreachable!("help and release identity do not initialize persistence")
-    }
-
-    fn audit_exporter<'a>(
-        &'a self,
-        _database_url: &'a str,
-        _database_max_connections: usize,
-    ) -> LauncherFuture<'a, Arc<dyn nazo_persistence::SecurityAuditExporter>> {
-        unreachable!("help and release identity do not initialize persistence")
-    }
-
-    fn admin_provisioner<'a>(
-        &'a self,
-        _config: &'a ConfigSource,
-    ) -> LauncherFuture<'a, Arc<dyn nazo_persistence::AdminProvisionStore>> {
-        unreachable!("help and release identity do not initialize persistence")
-    }
-}
-
 struct UnusedTransientStateLauncher;
 
 struct UnusedAvatarObjectStoreLauncher;
 
 impl TransientStateLauncher for UnusedTransientStateLauncher {
     fn server_config_extension(&self) -> crate::config::ServerConfigExtension {
-        crate::config::ServerConfigExtension::new(
-            "VALKEY_URL: \"redis://127.0.0.1:6379/0\"\n".to_owned(),
-            vec![
-                "VALKEY_COMMAND_TIMEOUT_MS",
-                "VALKEY_STATE_EPOCH",
-                "VALKEY_URL",
-            ],
-            "VALKEY_STATE_EPOCH",
-        )
+        crate::launchers::valkey::RespTransientStateLauncher.server_config_extension()
     }
 
     fn server_bindings<'a>(
@@ -81,8 +36,8 @@ impl AvatarObjectStoreLauncher for UnusedAvatarObjectStoreLauncher {
     }
 }
 
-fn unused_launcher() -> Arc<dyn PersistenceLauncher> {
-    Arc::new(UnusedLauncher)
+fn unused_launcher(_: &str) -> anyhow::Result<&'static dyn PersistenceLauncher> {
+    unreachable!("help and release identity do not select persistence")
 }
 
 fn unused_transient_state_launcher() -> Arc<dyn TransientStateLauncher> {
@@ -137,7 +92,8 @@ fn help_is_available_without_starting_a_runtime() {
 async fn public_help_command_completes_without_loading_runtime_configuration() {
     run(
         ["nazoauth".to_owned(), "help".to_owned()],
-        unused_launcher(),
+        "adapter://unused",
+        unused_launcher,
         unused_transient_state_launcher(),
         unused_avatar_object_store_launcher(),
     )
@@ -149,7 +105,8 @@ async fn public_help_command_completes_without_loading_runtime_configuration() {
 async fn release_identity_completes_without_loading_runtime_configuration() {
     run(
         ["nazoauth".to_owned(), "release-identity".to_owned()],
-        unused_launcher(),
+        "adapter://unused",
+        unused_launcher,
         unused_transient_state_launcher(),
         unused_avatar_object_store_launcher(),
     )
@@ -346,4 +303,10 @@ fn mdoc_management_is_explicit_and_tenant_scoped() {
             "accepted malformed management invocation: {args:?}"
         );
     }
+}
+
+#[cfg(not(feature = "rocksdb"))]
+#[test]
+fn embedded_database_requires_an_explicit_build() {
+    assert!(crate::launchers::persistence("file:///data/db").is_err());
 }

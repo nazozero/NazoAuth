@@ -17,7 +17,7 @@ use crate::{
     users::corrupt,
 };
 
-const TRANSACTION: u8 = 0xde;
+pub(crate) const TRANSACTION: u8 = 0xde;
 const REQUEST: u8 = 0xdf;
 
 pub(crate) struct PresentationStore(EncryptedStore);

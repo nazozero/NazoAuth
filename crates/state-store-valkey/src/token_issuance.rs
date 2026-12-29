@@ -5,11 +5,11 @@ use nazo_auth::{
 };
 
 use crate::{
-    AuthorizationStore, Error, ErrorKind, RateDimension, RateLimitStore, TokenStateStore,
-    ValkeyConnection,
+    AuthorizationStore, Error, ErrorKind, RateDimension, RateLimitStore, RespConnection,
+    TokenStateStore,
 };
 
-/// Valkey mechanisms required by token issuance. Business policy remains in `nazo-auth`.
+/// RESP mechanisms required by token issuance. Business policy remains in `nazo-auth`.
 #[derive(Clone, Debug)]
 pub struct TokenIssuanceStateAdapter {
     authorization: AuthorizationStore,
@@ -19,7 +19,7 @@ pub struct TokenIssuanceStateAdapter {
 
 impl TokenIssuanceStateAdapter {
     #[must_use]
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             authorization: AuthorizationStore::new(connection),
             tokens: TokenStateStore::new(connection),

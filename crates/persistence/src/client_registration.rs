@@ -1,10 +1,11 @@
-//! Adapter-owned decoding of validated client metadata.
+//! Decode the persisted client registration shared by JSON-backed adapters.
+//! The validated domain type is deliberately not a general-purpose JSON input.
 
 use nazo_auth::ValidatedClientRegistration;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct StoredPresentation {
     logo_uri: Option<String>,
     policy_uri: Option<String>,
@@ -12,7 +13,7 @@ struct StoredPresentation {
 }
 
 #[derive(Deserialize)]
-pub(super) struct StoredRegistration {
+pub struct StoredRegistration {
     client_id: String,
     client_name: String,
     client_type: String,
@@ -67,8 +68,9 @@ pub(super) struct StoredRegistration {
 }
 
 impl StoredRegistration {
-    pub(super) fn into_domain(self) -> ValidatedClientRegistration {
-        ValidatedClientRegistration {
+    pub fn into_domain(self) -> Result<ValidatedClientRegistration, &'static str> {
+        self.security_policy.validate()?;
+        Ok(ValidatedClientRegistration {
             client_id: self.client_id,
             client_name: self.client_name,
             client_type: self.client_type,
@@ -125,6 +127,6 @@ impl StoredRegistration {
             authorization_encrypted_response_alg: self.authorization_encrypted_response_alg,
             authorization_encrypted_response_enc: self.authorization_encrypted_response_enc,
             security_policy: self.security_policy,
-        }
+        })
     }
 }

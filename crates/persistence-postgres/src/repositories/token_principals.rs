@@ -6,6 +6,7 @@ use diesel::{
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use nazo_auth::{CommitTokenIssuance, CommitTokenIssuanceResult, TokenPrincipalState};
 use nazo_identity::ports::RepositoryError;
+use nazo_persistence::tokens::requires_subject_binding;
 use uuid::Uuid;
 
 use crate::schema::oauth_subject_bindings;
@@ -42,7 +43,7 @@ pub(super) async fn snapshot(
         .filter(user_principals::id.nullable().eq(user_id))
         .select(user_principals::access_token_epoch)
         .single_value();
-    let private_subject = user_id.is_some_and(|id| subject != id.to_string());
+    let private_subject = user_id.is_some_and(|id| requires_subject_binding(id, subject));
     let bound_user = oauth_subject_bindings::table
         .filter(oauth_subject_bindings::tenant_id.eq(tenant_id))
         .filter(
@@ -166,7 +167,7 @@ pub(super) async fn ensure_subject_binding(
     let Some(user_id) = input.user_id else {
         return Ok(());
     };
-    if input.subject == user_id.to_string() || input.principal_state.subject_bound {
+    if input.principal_state.subject_bound || !requires_subject_binding(user_id, &input.subject) {
         return Ok(());
     }
     let inserted = sql_query(

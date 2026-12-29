@@ -24,7 +24,8 @@ nazo-runtime-modules.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v7", "serde"] }
+web-time.workspace = true
 
 [lints]
 workspace = true

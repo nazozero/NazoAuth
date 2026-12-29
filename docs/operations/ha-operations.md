@@ -1,9 +1,9 @@
-# PostgreSQL and Valkey Operations
+# PostgreSQL and Transient State Operations
 
 ## Scope
 
-PostgreSQL is the durable state tier. Valkey is the transient protocol state
-tier. Production operation requires explicit availability, backup, restore,
+PostgreSQL stores durable business facts. Embedded Nazo-State (single server)
+or a shared RESP endpoint stores transient protocol state. Production operation requires explicit availability, backup, restore,
 timeout, and partial-outage rules for both.
 
 ## State Classification
@@ -11,7 +11,7 @@ timeout, and partial-outage rules for both.
 | Store | State | Loss impact | Recovery expectation |
 | --- | --- | --- | --- |
 | PostgreSQL | users, clients, grants, refresh tokens, access-token revocation state, client metadata, committed authorization-decision facts and consumption fences, audit-relevant durable rows | durable account, client, token, and grant state can be lost or rolled back | restore from tested backups or promote a consistent replica |
-| Valkey | sessions, authorization codes, PAR handles, DPoP proof replay keys, client assertion replay keys, rate-limit counters, immutable consent preparation | in-flight browser/API transactions fail; replay/rate controls must not silently weaken | fail closed for security-sensitive paths; restart transactions after recovery |
+| Nazo-State or shared RESP | sessions, authorization codes, PAR handles, DPoP proof replay keys, client assertion replay keys, rate-limit counters, immutable consent preparation | in-flight browser/API transactions fail; replay/rate controls must not silently weaken | fail closed for security-sensitive paths; restart transactions after recovery |
 | PostgreSQL signing-key generation + deployment wrapping root | active, prepublished, and retained token-signing private/public keys plus request-object recipient | issued tokens can become unverifiable or signing continuity can break | restore the matching encrypted row and wrapping root before serving traffic |
 | Configured avatar storage | tenant-isolated local files or S3-compatible objects | profile media can be lost or desynchronized from PostgreSQL metadata | restore objects and metadata consistently; independent local disks are not shared storage |
 
@@ -22,10 +22,17 @@ mint replacement IACAs. See [managed OpenID4VC state](mdoc-shared-state.md).
 
 ## State epoch and restore boundary
 
-Valkey holds transient security state, rather than a cache that can be rolled
-back independently of PostgreSQL. Every transient business key is namespaced by
-`VALKEY_STATE_EPOCH`. Do not flush a shared logical database or restore an old
-Valkey snapshot as an installation, rollback, or recovery shortcut.
+Keep the deployment ID, `VALKEY_STATE_EPOCH` and state storage together on
+ordinary restarts. Never roll back transient security state independently of
+PostgreSQL or start with an empty replacement volume to bypass an open error.
+
+For embedded Nazo-State, keep the complete directory on a persistent local
+volume. Only one process can open it. A successful write has reached the OS.
+The [periodic WAL sync](configuration.md#transient-state) can leave an
+unsynchronized interval during host failure. Treat suspected loss as a
+recovery event. Keep ingress closed until prior proofs and assertions can no
+longer be accepted, invalidate affected sessions and establish a fresh epoch.
+A fresh epoch alone cannot make a previously accepted proof expire.
 
 For a PostgreSQL restore, the managed recovery flow selects a new UUIDv7 state
 epoch before the candidate starts. The new namespace leaves pre-restore pending
@@ -90,7 +97,7 @@ Operational response:
 
 ## Security-State Maintenance
 
-Every server process runs exactly one background maintenance worker owned by
+Every server process runs exactly one PostgreSQL maintenance worker owned by
 the host. There is no leader election: each instance runs its own worker, and
 per-family advisory locks plus `FOR UPDATE SKIP LOCKED` keep concurrent
 instances from double-processing the same rows.

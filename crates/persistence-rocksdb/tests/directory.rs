@@ -13,7 +13,7 @@ mod tenancy;
 use tenancy::provisioning;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn directory_revision_collision_and_receipt_survive_reopen() {
+async fn directory_receipts_survive_reopen_and_checkpoint_preserves_the_prior_revision() {
     let path = std::env::temp_dir().join(format!("nazo-rocksdb-directory-{}", Uuid::new_v4()));
     let store = RocksDb::open(&path).unwrap();
     let actor = serde_json::json!({"controller":"test"});
@@ -114,7 +114,11 @@ async fn directory_revision_collision_and_receipt_survive_reopen() {
         })
         .await
         .unwrap();
-    assert_eq!(store.current_revision().await.unwrap(), 2);
+    let before_disable = store.load_active().await.unwrap();
+    assert_eq!(before_disable.revision, 2);
+    assert_eq!(before_disable.tenants.len(), 2);
+    let checkpoint = path.with_extension("checkpoint");
+    store.checkpoint(&checkpoint).unwrap();
     let disable_id = Uuid::now_v7().to_string();
     store
         .execute_control_operation(DirectoryControlFrame {
@@ -136,7 +140,14 @@ async fn directory_revision_collision_and_receipt_survive_reopen() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(store.load_active().await.unwrap().tenants.len(), 1);
+    let current = store.load_active().await.unwrap();
+    assert_eq!(current.revision, 3);
+    assert_eq!(current.tenants.len(), 1);
     drop(store);
+
+    let restored = RocksDb::open(&checkpoint).unwrap();
+    assert_eq!(restored.load_active().await.unwrap(), before_disable);
+    drop(restored);
+    std::fs::remove_dir_all(checkpoint).unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }

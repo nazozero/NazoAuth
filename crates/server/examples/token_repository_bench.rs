@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
-#[path = "../tests/support/clients.rs"]
+#[path = "../../persistence-rocksdb/tests/support/clients.rs"]
 mod clients;
 
 struct Options {

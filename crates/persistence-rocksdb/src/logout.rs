@@ -15,7 +15,7 @@ use crate::{
     db::{decode, key, map_error, put, put_expiring, read_tx},
 };
 
-const DELIVERY: u8 = 0xa0;
+pub(crate) const DELIVERY: u8 = 0xa0;
 const DUE: u8 = 0xa1;
 const IDEMPOTENT: u8 = 0xa2;
 

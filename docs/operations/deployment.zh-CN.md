@@ -1,7 +1,7 @@
 # 部署指南
 
 默认原生可执行文件使用 PostgreSQL。需要单进程本地持久数据库时，可从源码构建
-[RocksDB 可执行文件](rocksdb.md)，并遵循其数据库目录独占及备份恢复流程。
+带 [RocksDB 适配器](rocksdb.md) 的 `nazoauth`，并遵循其数据库目录独占及备份恢复流程。
 
 NazoAuth 原生宿主提供两条部署契约：源码开发使用 Compose；独立 Linux 生产部署
 使用经过签名验证的 `nazoauthctl`，支持 Podman、Docker 和宿主机 systemd。
@@ -24,20 +24,36 @@ NazoAuth 原生宿主提供两条部署契约：源码开发使用 Compose；独
 - Docker Engine，或兼容 Compose 的容器运行时；
 - Docker Compose v2。
 
-在仓库根目录执行：
+新建的单机部署默认使用 PostgreSQL 和嵌入式 Nazo-State。已有 Valkey 部署请保留原
+Compose 项目名和凭据，按下文的 Valkey 方式启动。在仓库根目录执行：
 
 ```sh
 export NAZOAUTH_POSTGRES_PASSWORD='请替换为唯一的runtime密码'
 export NAZOAUTH_POSTGRES_LIFECYCLE_PASSWORD='请替换为不同的lifecycle密码'
 export NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY_ID='deployment-signing-root'
 export NAZOAUTH_SIGNING_KEY_ENCRYPTION_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-export NAZOAUTH_VALKEY_PASSWORD='请替换为唯一的Valkey密码'
 export NAZOAUTH_VALKEY_STATE_EPOCH='请替换为新生成的UUIDv7'
 docker compose up -d --build
 docker compose ps
 ```
 
-签名密钥包装根只生成一次，并随数据库保存；重启部署时复用同一包装根。
+签名密钥包装根和状态 epoch 只生成一次，随数据库保存，正常重启和重建容器时保持不变。
+`nazo_state` 卷挂载到 `/var/lib/nazo_oauth/state`，保存 WAL 和检查点。`instance_data`
+卷保存部署 ID。两个卷都要保留，每个嵌入式目录只允许一个服务进程使用。自行使用 Docker
+部署时，请持久化整个 `DATA_DIR` 或分别挂载各数据子目录。如果自定义 `file:` 地址位于
+`DATA_DIR` 之外，还要给该路径单独挂载可写卷。状态目录属主为 `10001:10001`，权限为 `0700`。
+
+**Valkey 部署**沿用原来的 PostgreSQL 配置、签名密钥包装根和状态 epoch。设置原有密码，
+每次执行 Compose 命令时同时指定两个文件：
+
+```sh
+export NAZOAUTH_VALKEY_PASSWORD='请替换为Valkey密码'
+docker compose -f compose.yml -f compose.valkey.yml up -d --build
+```
+
+此配置启动 Valkey 并复用原有的 `valkey_data` 卷。如果设置了密码却未加载覆盖文件，
+初始化会停止，避免误用空库。切换后端不会迁移会话、计数器和防重放记录。多实例应用
+必须共用同一套 [RESP 服务](configuration.md#transient-state)。
 
 启动前必须替换全部占位值。密码会嵌入连接 URL，因此只能使用 RFC 3986
 unreserved 字符（`A-Z`、`a-z`、`0-9`、`-`、`.`、`_`、`~`）。lifecycle
@@ -74,9 +90,9 @@ Compose server 使用非特权容器用户 `10001:10001`；root `runtime-init` �
 必须把 `<NazoAuth实际看到的入口代理CIDR>` 替换为 TLS 终止入口的精确地址。Compose
 路径属于 trusted-proxy 部署，不会挂载 Direct TLS 所需的服务端证书和客户端 CA 文件。
 
-Compose 使用显式提供的凭据启动 PostgreSQL 和 Valkey，通过 lifecycle PostgreSQL
-role 执行迁移，再使用独立的 runtime role 启动服务。迁移启动只依赖 PostgreSQL；
-只有服务端需要等待 Valkey 就绪。保留默认 loopback origin 与端口时，可打开：
+Compose 先准备数据卷并启动 PostgreSQL，通过 lifecycle role 执行迁移，再使用独立的
+runtime role 启动服务。加载 Valkey 覆盖文件后，只有服务端需要等待 Valkey 就绪。
+保留默认 loopback origin 与端口时，可打开：
 
 - `http://127.0.0.1:8000/health`：依赖就绪探针
 - `http://127.0.0.1:8000/live`：进程存活探针
@@ -96,7 +112,7 @@ curl --fail --header 'Host: auth.example.com' http://127.0.0.1:8000/health
 
 首次源码构建需要联网下载 Rust 依赖；后续构建会复用本地容器缓存。
 
-默认配置只用于 loopback 本地体验。PostgreSQL、Valkey 和应用状态（包括签名密钥、头像、
+默认配置只用于 loopback 本地体验。PostgreSQL、短期协议状态和应用状态（包括签名密钥、头像、
 生成的应用秘密、管理员创建 receipt 及 UI release 缓存）均使用命名卷，执行
 `docker compose down` 后仍会保留。除非明确要删除全部本地数据，不要执行
 `docker compose down -v`。
@@ -256,10 +272,10 @@ snapshot 恢复。完整边界见[一键安装与升级](one-click-update.zh-CN.
 
 仓库内置的是单节点拓扑。用于生产前还需要：
 
-- 备份 Compose 数据库、Valkey 状态和生成的应用秘密；
-- 在适当的秘密管理系统中保存显式配置的 PostgreSQL 与 Valkey 凭据；
+- 备份 PostgreSQL、短期协议状态、部署身份和生成的应用秘密；
+- 在适当的秘密管理系统中保存 PostgreSQL 凭据以及启用 Valkey 时使用的凭据；
 - 建立可验证的备份和恢复流程；
-- 监控 PostgreSQL、Valkey、磁盘空间和 `/health`；仅用 `/live` 判断是否应重启进程；
+- 监控 PostgreSQL、当前短期状态后端、磁盘空间和 `/health`；仅用 `/live` 判断是否应重启进程；
 - 将加密 keyset 放在持久存储上，独立保护包装根，并保留配置的头像对象；
 - 需要 HA 时改用外部 PostgreSQL/Valkey 或编排平台；
 - 对精确提交执行

@@ -264,3 +264,31 @@ async fn instance_mutation_rolls_back_on_event_conflict_and_records_stale_work()
             .any(|event| event.event_type == ModuleEventType::StaleTransitionDiscarded)
     );
 }
+
+#[tokio::test]
+async fn native_revisions_are_not_limited_by_javascript_number_precision() {
+    let database = database::Database::new();
+    let store = database.store();
+    let max = i64::MAX as u64;
+    let record = desired(max, DesiredMode::Enabled).next;
+    let tx = store.transaction();
+    put(
+        &tx,
+        &desired_key(store.tenant_id, record.module_id),
+        &DesiredRow::from_record(&record).unwrap(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let current = store.read_desired(record.module_id).await.unwrap().unwrap();
+    assert_eq!(current.revision, record.revision);
+    assert!(
+        store
+            .compare_and_set_desired(desired(max + 1, DesiredMode::Disabled))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.read_desired(record.module_id).await.unwrap(),
+        Some(current)
+    );
+}

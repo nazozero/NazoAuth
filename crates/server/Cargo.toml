@@ -7,24 +7,24 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[features]
-rocksdb = ["dep:nazo-rocksdb"]
-
 [[bin]]
 name = "nazoauth"
 path = "src/main.rs"
 test = false
 
-[[bin]]
-name = "nazoauth-rocksdb"
-path = "src/main_rocksdb.rs"
+[[example]]
+name = "token_repository_bench"
 required-features = ["rocksdb"]
-test = false
 
 [[example]]
 name = "mdoc_http_performance"
 path = "examples/mdoc_http_performance/main.rs"
 test = false
+
+[features]
+default = ["embedded-state"]
+rocksdb = ["dep:nazo-rocksdb"]
+embedded-state = ["nazo-valkey/embedded"]
 
 [dependencies]
 actix-files.workspace = true
@@ -79,7 +79,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-sigstore-verify = { version = "0.16.0", default-features = false, features = ["aws-lc-rs"] }
+sigstore-verify = { version = "0.17.0", default-features = false, features = ["aws-lc-rs"] }
 tar.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["full"] }

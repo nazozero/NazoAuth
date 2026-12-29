@@ -1386,7 +1386,7 @@ async fn authentication_class_downgrade_rolls_back_when_required_audit_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_snapshot_candidate_rechecks_terminal_state_and_member_at_commit() {
     let Some(url) = database_url() else { return };
-    for change in ["revoke", "expire", "rerotate", "spent-edge"] {
+    for change in ["revoke", "expire", "rerotate", "spent-edge", "spent-member"] {
         let fixture = fixture(&url).await;
         let (original_raw, original) = issue_with_binding(&url, &fixture, Some("dpop")).await;
         let repository = TokenIssuanceRepository::new(create_pool(&url, 2).unwrap());
@@ -1423,7 +1423,11 @@ async fn r05_snapshot_candidate_rechecks_terminal_state_and_member_at_commit() {
         }) = retry.refresh_token.as_mut()
         {
             token.lost_response_retry = Some(nazo_auth::LostResponseRetry {
-                original_id: original.id,
+                original_id: if change == "spent-member" {
+                    Uuid::now_v7()
+                } else {
+                    original.id
+                },
                 original_blake3: original.token_blake3,
                 retry_started_at: Timestamp::now(),
             });
@@ -1459,6 +1463,7 @@ async fn r05_snapshot_candidate_rechecks_terminal_state_and_member_at_commit() {
                     CommitTokenIssuanceResult::Committed
                 );
             }
+            "spent-member" => {}
             "spent-edge" => {
                 sql_query("UPDATE oauth_refresh_spent_tokens SET spent_at = CURRENT_TIMESTAMP - interval '61 seconds' WHERE tenant_id = $1 AND refresh_token_blake3 = $2")
                     .bind::<sql_types::Uuid, _>(tenant()).bind::<sql_types::Binary, _>(original.token_blake3.as_slice())
@@ -1466,7 +1471,7 @@ async fn r05_snapshot_candidate_rechecks_terminal_state_and_member_at_commit() {
             }
             _ => unreachable!(),
         }
-        let expected = if matches!(change, "rerotate" | "spent-edge") {
+        let expected = if matches!(change, "rerotate" | "spent-edge" | "spent-member") {
             CommitTokenIssuanceResult::RotationConflict
         } else {
             CommitTokenIssuanceResult::RefreshGrantUnavailable

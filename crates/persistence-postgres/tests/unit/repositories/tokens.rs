@@ -50,46 +50,6 @@ fn valid_refresh_token() -> nazo_auth::RefreshTokenCommit {
 }
 
 #[test]
-fn refresh_token_validation_accepts_complete_current_context() {
-    let token = valid_refresh_token();
-    validate_refresh_commit(&token).expect("complete refresh token is valid");
-}
-
-#[test]
-fn refresh_token_validation_rejects_malformed_context_and_audiences() {
-    let mut invalid_version = valid_refresh_token();
-    contract_mut(&mut invalid_version)
-        .authentication_context
-        .version = nazo_auth::RefreshTokenAuthenticationContext::CURRENT_VERSION + 1;
-    assert!(matches!(
-        validate_refresh_commit(&invalid_version),
-        Err(RepositoryError::Consistency(message)) if message.contains("complete immutable")
-    ));
-
-    let mut no_audiences = valid_refresh_token();
-    token_mut(&mut no_audiences).audiences.clear();
-    assert!(validate_refresh_commit(&no_audiences).is_err());
-
-    let mut blank_audience = valid_refresh_token();
-    token_mut(&mut blank_audience).audiences = vec!["  ".to_owned()];
-    assert!(validate_refresh_commit(&blank_audience).is_err());
-
-    let mut future_authentication = valid_refresh_token();
-    let future_time = token_mut(&mut future_authentication).issued_at.as_second() + 1;
-    contract_mut(&mut future_authentication)
-        .authentication_context
-        .auth_time = future_time;
-    assert!(validate_refresh_commit(&future_authentication).is_err());
-
-    let mut empty_amr = valid_refresh_token();
-    contract_mut(&mut empty_amr)
-        .authentication_context
-        .amr
-        .clear();
-    assert!(validate_refresh_commit(&empty_amr).is_err());
-}
-
-#[test]
 fn refresh_family_lock_key_is_the_shared_high_xor_low_formula() {
     // The maintenance reclaim must try-lock exactly the key writers take with
     // pg_advisory_xact_lock; a divergent formula would open a second lock
@@ -276,18 +236,6 @@ async fn ownership_public_uuid_boundary_rejects_before_connection() {
         );
     }
     assert_eq!(pool.status().size, 0);
-}
-
-#[test]
-fn new_family_requires_current_encoding_and_nonblank_generation_sid() {
-    let mut legacy = valid_refresh_token();
-    contract_mut(&mut legacy).authentication_context.version = 1;
-    assert!(validate_refresh_commit(&legacy).is_err());
-    for sid in ["", " "] {
-        let mut invalid = valid_refresh_token();
-        token_mut(&mut invalid).id_token_sid = Some(sid.into());
-        assert!(validate_refresh_commit(&invalid).is_err());
-    }
 }
 
 #[test]
