@@ -9,8 +9,9 @@ use nazo_server as _;
 #[path = "../../src"]
 mod native {
     pub(crate) mod adapters;
+    #[path = "bootstrap/startup/services/capabilities.rs"]
+    pub(crate) mod capabilities;
     pub(crate) mod config;
-    pub(crate) mod runtime_modules;
     pub(crate) mod settings;
 
     #[path = "bootstrap"]
@@ -20,20 +21,14 @@ mod native {
     }
 }
 use native::services::{authentication_services, registration_services};
-pub(crate) use native::{adapters, config, runtime_modules, settings};
+pub(crate) use native::{adapters, config, settings};
 
 mod bootstrap {
     pub(crate) use crate::authentication_services::LoginPasswordVerifier;
     pub(crate) use crate::registration_services::RegistrationSecretHasher;
 
-    mod assembly {
-        pub(crate) mod native {
-            include!("native_capabilities.rs");
-        }
-    }
-
     pub(crate) mod test_support {
-        pub(crate) use super::assembly::native::application_capabilities;
+        pub(crate) use crate::native::capabilities::application_capabilities;
     }
 }
 
@@ -44,23 +39,7 @@ mod test_support;
 #[path = "../../tests/unit/mdoc_http_performance.rs"]
 mod measurement;
 
-fn assembly_function(source: &str) -> &str {
-    let start = source
-        .find("pub(crate) fn application_capabilities(")
-        .expect("native capability assembler must exist");
-    let function = &source[start..];
-    let end = function.find("\n}\n").expect("complete native assembler") + 3;
-    &function[..end]
-}
-
 fn main() {
-    // Only native capability wiring is copied for private-module visibility.
-    // A changed production assembler must update this fixture before measuring.
-    assert_eq!(
-        assembly_function(include_str!("../../src/bootstrap/startup/services.rs")),
-        assembly_function(include_str!("native_capabilities.rs")),
-        "benchmark capability wiring must match the production assembler exactly"
-    );
     actix_web::rt::System::new().block_on(async {
         match std::env::var("NAZO_MDOC_ACTION")
             .as_deref()
