@@ -31,8 +31,11 @@ jobs:
       matrix:
         include:
           - name: performance runner
-            containerfile: perf/runner/Containerfile
+            target: runner
             image: nazoauth-perf-runner:ci
+          - name: performance fixture
+            target: fixture
+            image: nazoauth-perf-fixture:ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -42,13 +45,19 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: ${{ matrix.containerfile }}
+          file: perf/runner/Containerfile
+          target: ${{ matrix.target }}
           tags: ${{ matrix.image }}
           pull: true
           load: true
-          cache-from: type=gha,scope=nazoauth-performance-runner
-          cache-to: type=gha,mode=max,scope=nazoauth-performance-runner
+          cache-from: type=gha,scope=nazoauth-performance-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=nazoauth-performance-${{ matrix.target }}
 
       - name: Smoke test image
         shell: bash
-        run: docker run --rm "${{ matrix.image }}" --version
+        run: |
+          if [[ "${{ matrix.target }}" == fixture ]]; then
+            docker run --rm "${{ matrix.image }}" python /tmp/fixtures.py --help
+          else
+            docker run --rm "${{ matrix.image }}" --version
+          fi
