@@ -82,6 +82,8 @@ jobs:
               --severity CRITICAL,HIGH \
               --ignore-unfixed \
               --input /image.tar
+      - name: Verify embedded state across container replacement
+        run: bash scripts/test_embedded_compose.sh nazo-oauth-supply-chain:${{ github.sha }}
       - name: Upload scanned service image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
