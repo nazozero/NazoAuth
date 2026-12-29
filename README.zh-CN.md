@@ -73,8 +73,12 @@ Implicit、Hybrid、密码授权、未签名 Request Object 和 CIBA push 不受
 ## 部署
 
 使用 [NazoAuthCtl](https://github.com/nazozero/NazoAuthCtl) 在本机或 SSH 主机上安装并管理正式版本。
-运行方式可选 Docker、Podman 或宿主机二进制。当前发行版使用 PostgreSQL、Valkey 适配器，
+运行方式可选 Docker、Podman 或宿主机二进制。受管安装使用 PostgreSQL、Valkey 适配器，
 部署前需要准备公网 HTTPS issuer、具有独立 runtime/lifecycle 角色的 PostgreSQL，以及 Valkey。
+
+单机开发使用 [Compose](docs/operations/deployment.zh-CN.md#源码树开发沙箱) 时，默认启用
+PostgreSQL 和嵌入式 Nazo-State。容器重建后会复用命名卷中的状态。已有 Valkey 部署请同时
+加载 `compose.yml` 和 `compose.valkey.yml`，继续使用原有数据。
 
 使用 Cloudflare D1 的 WASM 部署方式见
 [Cloudflare Workers 适配器指南](docs/operations/cloudflare-workers.md)和
@@ -156,11 +160,11 @@ https://auth.example.com/.well-known/openid-configuration
 flowchart TB
     Core["协议与身份核心"] --> Ports["持久化与状态接口"]
     PG["PostgreSQL 适配器"] -. 持久化 .-> Ports
-    VK["Valkey 适配器"] -. 短期状态 .-> Ports
+    KV["Nazo-State / RESP 适配器"] -. 短期状态 .-> Ports
 ~~~
 
-PostgreSQL、Valkey 是目前已经实现的适配器，并非核心架构必须依赖的存储。
-入口程序负责选择和装配它们，协议与业务 crate 不依赖对应驱动。
+原生服务端默认装配 PostgreSQL 和嵌入式 Nazo-State。多实例部署通过 `VALKEY_URL` 指定共享的独立 RESP 服务。
+协议与业务 crate 不依赖具体存储驱动。
 头像存储另有本地和 S3 兼容适配器。
 
 请求进入业务处理前，先完成租户选择。每个活跃租户拥有独立服务图和签名密钥生命周期。
