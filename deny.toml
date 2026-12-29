@@ -5,8 +5,8 @@ yanked = "deny"
 [[advisories.ignore]]
 id = "RUSTSEC-2026-0543"
 allow = ["worker@0.9.0"]
-expiry = "2026-12-19"
-reason = "Informational unmaintained notice: the latest official SDK, worker 0.9.0, requires chrono unconditionally and no patched chrono version exists. Remove when the SDK drops chrono."
+expiry = "2027-01-28"
+reason = "Informational unmaintained notice: worker 0.9.0 and 0.10.0 require chrono unconditionally and no patched chrono version exists. Remove when the SDK drops chrono."
 
 [licenses]
 version = 2
@@ -25,7 +25,10 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-exceptions = []
+exceptions = [
+    { crate = "rustc_apfloat@=0.2.3", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    { crate = "xxhash-rust@=0.8.21", allow = ["BSL-1.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

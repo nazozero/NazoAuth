@@ -1,11 +1,11 @@
-use fred::prelude::LuaInterface;
+use crate::connection::Transport;
 use nazo_auth::{
     CibaAtomicResult, CibaPingClaimBatch, CibaPingDelivery, CibaPingFinishOutcome,
     CibaPingFinishResult, CibaPingNotificationStatus, CibaRequestState, CibaStatePortError,
     CibaStateStorePort, CibaStateVersion, CibaStoredRequest,
 };
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const SNAPSHOT_SCRIPT: &str = r#"
 local value = redis.call('GET', KEYS[1])
@@ -75,56 +75,57 @@ return 'applied'
 const CLAIM_DUE_PING_SCRIPT: &str = r#"
 local now = tonumber(ARGV[1])
 local lock_until = tonumber(ARGV[2])
-local limit = tonumber(ARGV[3])
-local prefix = ARGV[4]
-local members = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, limit)
 local deliveries = {}
-for _, member in ipairs(members) do
-  local state_key = prefix .. member
-  local raw = redis.call('GET', state_key)
-  if not raw then
-    redis.call('ZREM', KEYS[1], member)
-  else
-    local ok, state = pcall(cjson.decode, raw)
-    local notification = ok and state['ping_notification'] or nil
-    if ok and tonumber(state['expires_at'] or 0) <= now then
-      if notification then
-        notification['status'] = 'failed'
-        notification['next_attempt_at'] = nil
-        notification['client_notification_token'] = nil
+for i = 3, #ARGV do
+  local member = ARGV[i]
+  local score = redis.call('ZSCORE', KEYS[1], member)
+  if score and tonumber(score) <= now then
+    local state_key = KEYS[i - 1]
+    local raw = redis.call('GET', state_key)
+    if not raw then
+      redis.call('ZREM', KEYS[1], member)
+    else
+      local ok, state = pcall(cjson.decode, raw)
+      local notification = ok and state['ping_notification'] or nil
+      if ok and tonumber(state['expires_at'] or 0) <= now then
+        if notification then
+          notification['status'] = 'failed'
+          notification['next_attempt_at'] = nil
+          notification['client_notification_token'] = nil
+          state['ping_notification'] = notification
+          redis.call('SET', state_key, cjson.encode(state), 'KEEPTTL')
+        end
+        redis.call('ZREM', KEYS[1], member)
+      elseif notification
+        and notification['status'] == 'pending'
+        and notification['auth_req_id']
+        and notification['client_notification_token']
+        and tonumber(notification['next_attempt_at'] or 0) <= now then
+        notification['attempts'] = tonumber(notification['attempts'] or 0) + 1
+        notification['next_attempt_at'] = lock_until
         state['ping_notification'] = notification
         redis.call('SET', state_key, cjson.encode(state), 'KEEPTTL')
+        redis.call('ZADD', KEYS[1], lock_until, member)
+        table.insert(deliveries, {
+          auth_req_id_hash = member,
+          auth_req_id = notification['auth_req_id'],
+          endpoint = notification['endpoint'],
+          client_notification_token = notification['client_notification_token'],
+          attempts = notification['attempts'],
+          expires_at = state['expires_at']
+        })
+      elseif notification
+        and notification['status'] == 'pending'
+        and tonumber(notification['next_attempt_at'] or 0) > now then
+        redis.call('ZADD', KEYS[1], tonumber(notification['next_attempt_at']), member)
+      else
+        redis.call('ZREM', KEYS[1], member)
       end
-      redis.call('ZREM', KEYS[1], member)
-    elseif notification
-      and notification['status'] == 'pending'
-      and notification['auth_req_id']
-      and notification['client_notification_token']
-      and tonumber(notification['next_attempt_at'] or 0) <= now then
-      notification['attempts'] = tonumber(notification['attempts'] or 0) + 1
-      notification['next_attempt_at'] = lock_until
-      state['ping_notification'] = notification
-      redis.call('SET', state_key, cjson.encode(state), 'KEEPTTL')
-      redis.call('ZADD', KEYS[1], lock_until, member)
-      table.insert(deliveries, {
-        auth_req_id_hash = member,
-        auth_req_id = notification['auth_req_id'],
-        endpoint = notification['endpoint'],
-        client_notification_token = notification['client_notification_token'],
-        attempts = notification['attempts'],
-        expires_at = state['expires_at']
-      })
-    elseif notification
-      and notification['status'] == 'pending'
-      and tonumber(notification['next_attempt_at'] or 0) > now then
-      redis.call('ZADD', KEYS[1], tonumber(notification['next_attempt_at']), member)
-    else
-      redis.call('ZREM', KEYS[1], member)
     end
   end
 end
-if #deliveries == 0 then return {#members, '[]'} end
-return {#members, cjson.encode(deliveries)}
+if #deliveries == 0 then return '[]' end
+return cjson.encode(deliveries)
 "#;
 
 const FINISH_PING_SCRIPT: &str = r#"
@@ -159,11 +160,11 @@ return 'applied'
 
 #[derive(Clone, Debug)]
 pub struct CibaStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl CibaStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -189,17 +190,33 @@ impl CibaStore {
             notification.auth_req_id = Some(auth_req_id.to_owned());
         }
         let raw = serde_json::to_string(&state).map_err(serialization_error)?;
-        let reply = command::eval_string(
-            &self.connection,
-            SET_NX_DEADLINE_SCRIPT,
-            vec![keys::ciba(auth_req_id)],
-            vec![
-                raw,
-                state.retention_expires_at.to_string(),
-                authorization_deadline.map_or_else(String::new, |value| value.to_string()),
-            ],
-        )
-        .await?;
+        let scoped = self.connection.state_key(keys::ciba(auth_req_id));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    SET_NX_DEADLINE_SCRIPT,
+                    vec![scoped],
+                    vec![
+                        raw,
+                        state.retention_expires_at.to_string(),
+                        authorization_deadline.map_or_else(String::new, |value| value.to_string()),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .create_ciba(
+                        scoped,
+                        raw,
+                        state.retention_expires_at,
+                        authorization_deadline,
+                    )
+                    .await;
+            }
+        }?;
         parse_atomic(&reply)
     }
 
@@ -207,16 +224,16 @@ impl CibaStore {
         &self,
         auth_req_id: &str,
     ) -> Result<Option<CibaStoredRequest<CibaStateVersion>>, Error> {
-        let snapshot: Option<(String, i64)> = self
-            .connection
-            .client
-            .eval(
-                SNAPSHOT_SCRIPT,
-                self.connection.state_keys(vec![keys::ciba(auth_req_id)]),
-                Vec::<String>::new(),
-            )
-            .await
-            .map_err(Error::from_fred)?;
+        use fred::prelude::LuaInterface;
+        let key = self.connection.state_key(keys::ciba(auth_req_id));
+        let snapshot: Option<(String, i64)> = match &self.connection.client {
+            Transport::Remote(client) => client
+                .eval(SNAPSHOT_SCRIPT, vec![key], Vec::<String>::new())
+                .await
+                .map_err(Error::from_fred)?,
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => db.snapshot(&key)?.map(|(raw, ms)| (raw, ms / 1000)),
+        };
         let Some((raw, deadline)) = snapshot else {
             return Ok(None);
         };
@@ -260,25 +277,42 @@ impl CibaStore {
             .ping_notification
             .as_ref()
             .filter(|notification| notification.status == CibaPingNotificationStatus::Pending)
-            .and_then(|notification| notification.next_attempt_at)
-            .map_or_else(String::new, |value| value.to_string());
-        let reply = command::eval_string(
-            &self.connection,
-            COMPARE_SET_DEADLINE_SCRIPT,
-            vec![
-                keys::ciba_from_hash(&auth_req_id_hash),
-                keys::ciba_ping_queue(),
-            ],
-            vec![
-                expected.comparison_token().to_owned(),
-                raw,
-                expected.retention_expires_at().to_string(),
-                auth_req_id_hash,
-                due_at,
-                authorization_deadline.map_or_else(String::new, |value| value.to_string()),
-            ],
-        )
-        .await?;
+            .and_then(|notification| notification.next_attempt_at);
+        let scoped = self.connection.state_keys(vec![
+            keys::ciba_from_hash(&auth_req_id_hash),
+            keys::ciba_ping_queue(),
+        ]);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    COMPARE_SET_DEADLINE_SCRIPT,
+                    scoped,
+                    vec![
+                        expected.comparison_token().to_owned(),
+                        raw,
+                        expected.retention_expires_at().to_string(),
+                        auth_req_id_hash,
+                        due_at.map_or_else(String::new, |value| value.to_string()),
+                        authorization_deadline.map_or_else(String::new, |value| value.to_string()),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .change_ciba(
+                        scoped,
+                        expected.clone(),
+                        Some(raw),
+                        auth_req_id_hash,
+                        due_at,
+                        authorization_deadline,
+                    )
+                    .await;
+            }
+        }?;
         parse_atomic(&reply)
     }
 
@@ -298,21 +332,39 @@ impl CibaStore {
         authorization_deadline: Option<i64>,
     ) -> Result<CibaAtomicResult, Error> {
         let auth_req_id_hash = keys::ciba_hash(auth_req_id);
-        let reply = command::eval_string(
-            &self.connection,
-            COMPARE_DELETE_DEADLINE_SCRIPT,
-            vec![
-                keys::ciba_from_hash(&auth_req_id_hash),
-                keys::ciba_ping_queue(),
-            ],
-            vec![
-                expected.comparison_token().to_owned(),
-                expected.retention_expires_at().to_string(),
-                auth_req_id_hash,
-                authorization_deadline.map_or_else(String::new, |value| value.to_string()),
-            ],
-        )
-        .await?;
+        let scoped = self.connection.state_keys(vec![
+            keys::ciba_from_hash(&auth_req_id_hash),
+            keys::ciba_ping_queue(),
+        ]);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    COMPARE_DELETE_DEADLINE_SCRIPT,
+                    scoped,
+                    vec![
+                        expected.comparison_token().to_owned(),
+                        expected.retention_expires_at().to_string(),
+                        auth_req_id_hash,
+                        authorization_deadline.map_or_else(String::new, |value| value.to_string()),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .change_ciba(
+                        scoped,
+                        expected.clone(),
+                        None,
+                        auth_req_id_hash,
+                        None,
+                        authorization_deadline,
+                    )
+                    .await;
+            }
+        }?;
         parse_atomic(&reply)
     }
 
@@ -322,25 +374,47 @@ impl CibaStore {
         lock_until: i64,
         limit: usize,
     ) -> Result<CibaPingClaimBatch, Error> {
-        let (scanned, raw): (usize, String) = self
-            .connection
-            .client
-            .eval(
-                CLAIM_DUE_PING_SCRIPT,
-                self.connection.state_keys(vec![keys::ciba_ping_queue()]),
-                vec![
-                    now.to_string(),
-                    lock_until.to_string(),
-                    limit.to_string(),
-                    format!("{}oauth:ciba:", self.connection.state_prefix()),
-                ],
-            )
-            .await
-            .map_err(Error::from_fred)?;
-        Ok(CibaPingClaimBatch {
-            scanned,
-            deliveries: serde_json::from_str(&raw).map_err(serialization_error)?,
-        })
+        // Declare every accessed key. Candidates can move between selection and
+        // claim, so recheck each lease inside the atomic transition.
+        let queue = self.connection.state_key(keys::ciba_ping_queue());
+        use fred::interfaces::SortedSetsInterface;
+        match &self.connection.client {
+            Transport::Remote(client) => {
+                let limit =
+                    i64::try_from(limit).map_err(|_| Error::unexpected("invalid scan limit"))?;
+                let members: Vec<String> = client
+                    .zrangebyscore(queue.clone(), "-inf", now as f64, false, Some((0, limit)))
+                    .await
+                    .map_err(Error::from_fred)?;
+                let scanned = members.len();
+                if scanned == 0 {
+                    return Ok(CibaPingClaimBatch {
+                        scanned,
+                        deliveries: Vec::new(),
+                    });
+                }
+                let mut keys = Vec::with_capacity(scanned + 1);
+                keys.push(queue);
+                keys.extend(
+                    members
+                        .iter()
+                        .map(|member| self.connection.state_key(keys::ciba_from_hash(member))),
+                );
+                let mut args = Vec::with_capacity(scanned + 2);
+                args.extend([now.to_string(), lock_until.to_string()]);
+                args.extend(members);
+                let raw = command::eval_string(client, CLAIM_DUE_PING_SCRIPT, keys, args).await?;
+                Ok(CibaPingClaimBatch {
+                    scanned,
+                    deliveries: serde_json::from_str(&raw).map_err(serialization_error)?,
+                })
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                db.claim_ping(&self.connection, queue, now, lock_until, limit)
+                    .await
+            }
+        }
     }
 
     pub async fn finish_ping(
@@ -348,28 +422,41 @@ impl CibaStore {
         delivery: &CibaPingDelivery,
         outcome: CibaPingFinishOutcome,
     ) -> Result<CibaPingFinishResult, Error> {
-        let (status, next_attempt_at) = match outcome {
-            CibaPingFinishOutcome::Delivered => ("delivered", String::new()),
-            CibaPingFinishOutcome::Failed => ("failed", String::new()),
-            CibaPingFinishOutcome::RetryAt(next_attempt_at) => {
-                ("retry", next_attempt_at.to_string())
+        let scoped = self.connection.state_keys(vec![
+            keys::ciba_from_hash(&delivery.auth_req_id_hash),
+            keys::ciba_ping_queue(),
+        ]);
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(client, FINISH_PING_SCRIPT, scoped, {
+                    let (status, next_attempt_at) = match outcome {
+                        CibaPingFinishOutcome::Delivered => ("delivered", String::new()),
+                        CibaPingFinishOutcome::Failed => ("failed", String::new()),
+                        CibaPingFinishOutcome::RetryAt(next_attempt_at) => {
+                            ("retry", next_attempt_at.to_string())
+                        }
+                    };
+                    vec![
+                        delivery.auth_req_id_hash.clone(),
+                        delivery.attempts.to_string(),
+                        status.to_owned(),
+                        next_attempt_at,
+                    ]
+                })
+                .await
             }
-        };
-        let reply = command::eval_string(
-            &self.connection,
-            FINISH_PING_SCRIPT,
-            vec![
-                keys::ciba_from_hash(&delivery.auth_req_id_hash),
-                keys::ciba_ping_queue(),
-            ],
-            vec![
-                delivery.auth_req_id_hash.clone(),
-                delivery.attempts.to_string(),
-                status.to_owned(),
-                next_attempt_at,
-            ],
-        )
-        .await?;
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .finish_ping(
+                        scoped,
+                        delivery.auth_req_id_hash.clone(),
+                        delivery.attempts,
+                        outcome,
+                    )
+                    .await;
+            }
+        }?;
         match reply.as_str() {
             "applied" => Ok(CibaPingFinishResult::Applied),
             "missing" => Ok(CibaPingFinishResult::Missing),

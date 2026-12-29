@@ -39,7 +39,10 @@ pub fn storage_key(
 ) -> Result<String, crate::Error> {
     Ok(format!(
         "{}{}",
-        crate::connection::state_namespace(deployment_id, state_epoch, tenant_id)?,
+        crate::connection::tenant_namespace(
+            &crate::connection::deployment_namespace(deployment_id, state_epoch)?,
+            tenant_id
+        ),
         key.as_ref()
     ))
 }

@@ -1,3 +1,4 @@
+use crate::connection::Transport;
 use jiff::Timestamp;
 use nazo_identity::{
     UserId,
@@ -9,7 +10,7 @@ use nazo_identity::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Error, ValkeyConnection, command, keys};
+use crate::{Error, RespConnection, command, keys};
 
 const STAGE_SCRIPT: &str = r#"
 local now = redis.call('TIME')
@@ -68,11 +69,11 @@ fn parse_delivery(raw: String) -> Result<Option<DeliveryRecord>, Error> {
 
 #[derive(Clone, Debug)]
 pub struct DeliveryStore {
-    connection: ValkeyConnection,
+    connection: RespConnection,
 }
 
 impl DeliveryStore {
-    pub fn new(connection: &ValkeyConnection) -> Self {
+    pub fn new(connection: &RespConnection) -> Self {
         Self {
             connection: connection.clone(),
         }
@@ -96,18 +97,26 @@ impl DeliveryStore {
             value: stage.value,
         };
         let raw = envelope.encode()?;
-        match command::eval_string(
-            &self.connection,
-            STAGE_SCRIPT,
-            vec![keys::client_delivery(user, token)],
-            vec![
-                raw.clone(),
-                envelope.expires_at.as_millisecond().to_string(),
-            ],
-        )
-        .await?
-        .as_str()
-        {
+        let scoped = self
+            .connection
+            .state_key(keys::client_delivery(user, token));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    STAGE_SCRIPT,
+                    vec![scoped],
+                    vec![
+                        raw.clone(),
+                        envelope.expires_at.as_millisecond().to_string(),
+                    ],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => return db.stage(scoped, envelope.record(raw)).await,
+        }?;
+        match reply.as_str() {
             "created" => Ok(DeliveryStageResult::Created(envelope.record(raw))),
             "existing" => Ok(DeliveryStageResult::Existing),
             "expired" => Ok(DeliveryStageResult::Expired),
@@ -134,15 +143,27 @@ impl DeliveryStore {
         envelope.value["delivery_state"] = serde_json::json!("committed");
         envelope.value["approved_client_id"] = serde_json::json!(approved_client_id);
         let raw = envelope.encode()?;
-        match command::eval_string(
-            &self.connection,
-            PUBLISH_SCRIPT,
-            vec![keys::client_delivery(user, token)],
-            vec![expected.opaque_version.clone(), raw],
-        )
-        .await?
-        .as_str()
-        {
+        let scoped = self
+            .connection
+            .state_key(keys::client_delivery(user, token));
+        let reply = match &self.connection.client {
+            Transport::Remote(client) => {
+                command::eval_string(
+                    client,
+                    PUBLISH_SCRIPT,
+                    vec![scoped],
+                    vec![expected.opaque_version.clone(), raw],
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            Transport::Embedded(db) => {
+                return db
+                    .publish(scoped, expected.opaque_version.clone(), raw)
+                    .await;
+            }
+        }?;
+        match reply.as_str() {
             "published" => Ok(DeliveryPublish::Published),
             "missing_or_changed" => Ok(DeliveryPublish::MissingOrChanged),
             _ => Err(Error::unexpected(

@@ -265,10 +265,14 @@ async fn unversioned_sessions_require_fresh_login() {
 
 #[tokio::test]
 async fn oidc_logout_preserves_ceremony_binding_across_mfa_rotation() {
-    use nazo_identity::{ports::LoginSessionPort, session::UpstreamSession};
     let Some((store, _)) = setup().await else {
         return;
     };
+    logout_rotation(store).await;
+}
+
+async fn logout_rotation(store: SessionStore) {
+    use nazo_identity::{ports::LoginSessionPort, session::UpstreamSession};
     let now = jiff::Timestamp::now().as_second();
     let mut federated = payload();
     federated.set_upstream(Some(UpstreamSession {
@@ -412,4 +416,14 @@ async fn oidc_logout_preserves_ceremony_binding_across_mfa_rotation() {
             .unwrap()
             .is_none()
     );
+}
+
+#[cfg(feature = "embedded")]
+mod support;
+
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn embedded_session_contract() {
+    let (_dir, conn) = support::embedded().await;
+    logout_rotation(SessionStore::new(&conn)).await;
 }
