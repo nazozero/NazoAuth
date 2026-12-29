@@ -10,9 +10,10 @@
 - Windows MSVC：`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc`
 - macOS：`x86_64-apple-darwin`、`aarch64-apple-darwin`
 
-GitHub Release 仅保留上述 8 个 target 的 server 可执行文件，以及匹配版本且带
-provenance 的 `nazo-operator-protocol` crate。NazoAuthCtl 在独立仓库构建、签名和
-发布，不由 server Release 重复构建。
+GitHub Release 包含 12 项制品，包括上述 8 个平台的服务端可执行文件、同版本的
+`nazo-operator-protocol-<version>.crate` 与 `nazo-crypto-<version>.crate`，以及
+该标签下的 `LICENSE` 和 `NOTICE`。两个 crate 均在发布前完成包验证。
+NazoAuthCtl 在独立仓库构建、签名和发布。
 OCI Release 是一个只包含 `linux/amd64` 与 `linux/arm64` 的 index；签名 Release
 同时绑定 index digest 和两个 platform manifest digest。
 
