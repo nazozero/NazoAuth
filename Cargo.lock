@@ -3262,7 +3262,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen-test",
  "x509-parser",
- "yasna",
+ "yasna 0.7.0",
 ]
 
 [[package]]
@@ -3689,7 +3689,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "yaml_serde",
- "yasna",
+ "yasna 0.7.0",
  "zeroize",
 ]
 
@@ -4686,7 +4686,7 @@ dependencies = [
  "rustls-pki-types",
  "time",
  "x509-parser",
- "yasna",
+ "yasna 0.6.0",
 ]
 
 [[package]]
@@ -6893,6 +6893,12 @@ dependencies = [
  "bit-vec 0.9.1",
  "time",
 ]
+
+[[package]]
+name = "yasna"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35f2a60f1bec619f5ae4f2f70e076b8c68953c938d0ecdf2b84128fa65599001"
 
 [[package]]
 name = "yoke"

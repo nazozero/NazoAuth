@@ -128,7 +128,7 @@ webpki = { package = "rustls-webpki", version = "0.103.17" }
 worker = { version = "0.9.0", default-features = false }
 x509-cert = "0.3.1"
 x509-parser = "0.18.1"
-yasna = "0.6.0"
+yasna = "0.7.0"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [workspace.lints.rust]
